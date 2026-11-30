@@ -3,6 +3,7 @@ package com.mindguard.platform.accessibility
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.usage.UsageStatsManager
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
@@ -29,7 +30,6 @@ class MindGuardAccessibilityService : AccessibilityService() {
     private var lastFrozenActionAt = 0L
     private var lastUsageStatsCheckAt = 0L
     private var cachedForegroundPackage: String? = null
-    private var lastBlockActionAt = 0L
     private var activeShortVideoPackage: String? = null
     private var overlayTargetPackage: String? = null
     private var suppressReelsUntil = 0L
@@ -115,8 +115,9 @@ class MindGuardAccessibilityService : AccessibilityService() {
             hasExceededReelsLimit(packageName) &&
             isReelsEntryClick(event, packageName)
         ) {
-            // Stop the navigation before Reels opens; a single exit action prevents double-BACK.
-            exitReelsImmediately(packageName)
+            // Cover the attempted navigation immediately with the same blocking screen used
+            // when the time limit is reached while already watching.
+            blockReelsSurface(packageName)
             return
         }
 
@@ -381,6 +382,9 @@ class MindGuardAccessibilityService : AccessibilityService() {
         root: AccessibilityNodeInfo?,
         clickedText: String
     ): Boolean {
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED &&
+            INSTAGRAM_REELS_LABELS.any(clickedText::contains)
+        ) return true
         // A Reels tray can exist on Instagram Home; only player/viewer IDs are strong.
         if (source != null && isLargeReelsView(source, INSTAGRAM_REELS_VIEW_IDS)) {
             return true
@@ -401,6 +405,9 @@ class MindGuardAccessibilityService : AccessibilityService() {
         root: AccessibilityNodeInfo?,
         clickedText: String
     ): Boolean {
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED &&
+            FACEBOOK_REELS_LABELS.any(clickedText::contains)
+        ) return true
         if (source != null && isLargeReelsView(source, FACEBOOK_REELS_VIEW_IDS)) {
             return true
         }
@@ -415,7 +422,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
     /** True when any node in the tree carries one of the given labels. */
     private fun containsAnyLabel(node: AccessibilityNodeInfo, labels: List<String>, depth: Int): Boolean {
         if (depth > 20) return false
-        val value = "${node.text ?: ""} ${node.contentDescription ?: ""}".lowercase()
+        val value = "${node.text ?: ""} ${node.contentDescription ?: ""} ${node.viewIdResourceName ?: ""}".lowercase()
         if (value.isNotBlank() && labels.any(value::contains)) return true
         for (index in 0 until node.childCount) {
             val child = node.getChild(index) ?: continue
@@ -427,8 +434,8 @@ class MindGuardAccessibilityService : AccessibilityService() {
     /** True when a node carrying one of the labels is selected (an active bottom-nav tab). */
     private fun containsAnySelectedLabel(node: AccessibilityNodeInfo, labels: List<String>, depth: Int): Boolean {
         if (depth > 20) return false
-        val value = "${node.text ?: ""} ${node.contentDescription ?: ""}".lowercase()
-        if (value.isNotBlank() && labels.any(value::contains) && node.isSelected) return true
+        val value = "${node.text ?: ""} ${node.contentDescription ?: ""} ${node.viewIdResourceName ?: ""}".lowercase()
+        if (value.isNotBlank() && labels.any(value::contains) && (node.isSelected || node.isChecked)) return true
         for (index in 0 until node.childCount) {
             val child = node.getChild(index) ?: continue
             if (containsAnySelectedLabel(child, labels, depth + 1)) return true
@@ -727,19 +734,30 @@ class MindGuardAccessibilityService : AccessibilityService() {
             }
             elevation = 6 * resources.displayMetrics.density
             setOnClickListener {
-                val targetPackage = overlayTargetPackage
+                val blockPackage = overlayTargetPackage ?: activeShortVideoPackage ?: trackedPackage
                 removeReelsOverlay()
                 mainHandler.removeCallbacks(reelsMonitor)
-                resetTrackedReelsSession()
-                activeShortVideoPackage = null
-                suppressReelsUntil = SystemClock.elapsedRealtime() + BLOCK_SUPPRESSION_MS
-                overlayTargetPackage = null
-                val exited = if (isTikTok(targetPackage)) {
-                    performGlobalAction(GLOBAL_ACTION_HOME)
+                if (blockPackage != null &&
+                    (trackedPackage == blockPackage || activeShortVideoPackage == blockPackage)
+                ) {
+                    endReelsSession()
                 } else {
-                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    flushTrackedReelsSeconds()
+                    resetTrackedReelsSession()
                 }
-                if (!exited) performGlobalAction(GLOBAL_ACTION_HOME)
+                activeShortVideoPackage = null
+                overlayTargetPackage = null
+                suppressReelsUntil = SystemClock.elapsedRealtime() + BLOCK_SUPPRESSION_MS
+                val movedHome = performGlobalAction(GLOBAL_ACTION_HOME)
+                if (!movedHome) {
+                    runCatching {
+                        startActivity(
+                            Intent(Intent.ACTION_MAIN)
+                                .addCategory(Intent.CATEGORY_HOME)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    }
+                }
             }
         }
 
@@ -768,12 +786,6 @@ class MindGuardAccessibilityService : AccessibilityService() {
         reelsOverlay = root
     }
 
-    private fun isTikTok(packageName: String?): Boolean {
-        return packageName?.let {
-            it == TIKTOK_PACKAGE || it == TIKTOK_PACKAGE_ALT || it == TIKTOK_LITE_PACKAGE
-        } == true
-    }
-
     private fun removeReelsOverlay() {
         val overlay = reelsOverlay ?: return
         val windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -797,35 +809,11 @@ class MindGuardAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    /** True when the package is Facebook (main or Lite) — Facebook never shows overlay, only BACK exit. */
-    private fun isFacebookPackage(packageName: String): Boolean {
-        return packageName == FACEBOOK_PACKAGE || packageName == FACEBOOK_LITE_PACKAGE
-    }
-
     private fun blockReelsSurface(packageName: String) {
         mainHandler.removeCallbacks(reelsMonitor)
-        if (isFacebookPackage(packageName)) {
-            exitReelsImmediately(packageName)
-        } else {
-            showReelsOverlay(packageName)
-        }
-    }
-
-    private fun exitReelsImmediately(packageName: String) {
-        val now = SystemClock.elapsedRealtime()
-        suppressReelsUntil = now + BLOCK_SUPPRESSION_MS
-        if (lastBlockActionAt != 0L && now - lastBlockActionAt < BLOCK_ACTION_COOLDOWN_MS) return
-        lastBlockActionAt = now
-        mainHandler.removeCallbacks(reelsMonitor)
-        if (trackedPackage == packageName || activeShortVideoPackage == packageName) {
-            endReelsSession()
-        }
-        val exited = if (isTikTok(packageName)) {
-            performGlobalAction(GLOBAL_ACTION_HOME)
-        } else {
-            performGlobalAction(GLOBAL_ACTION_BACK)
-        }
-        if (!exited) performGlobalAction(GLOBAL_ACTION_HOME)
+        // Use one consistent blocking surface for Facebook, Instagram, and TikTok.
+        // showReelsOverlay is idempotent, so repeated accessibility events do not stack overlays.
+        showReelsOverlay(packageName)
     }
 
     private class OverlayWaveView(
@@ -909,11 +897,11 @@ class MindGuardAccessibilityService : AccessibilityService() {
             "الرسائل", "الملف الشخصي", "الإعدادات", "البحث"
         )
 
-        private val INSTAGRAM_REELS_LABELS = listOf("reels", "reels_tab", "reel_video", "clips")
-        private val INSTAGRAM_NON_REELS_LABELS = listOf("home", "الرئيسية", "الصفحة الرئيسية", "profile", "profile_tab", "dm", "messages", "search", "explore", "discover")
+        private val INSTAGRAM_REELS_LABELS = listOf("reels", "reels_tab", "reel_video", "clips", "ريلز", "مقاطع ريلز")
+        private val INSTAGRAM_NON_REELS_LABELS = listOf("home", "الرئيسية", "الصفحة الرئيسية", "profile", "profile_tab", "الملف الشخصي", "dm", "messages", "الرسائل", "search", "بحث", "explore", "استكشاف", "discover")
 
-        private val FACEBOOK_REELS_LABELS = listOf("reels", "reels_video", "reels_tab", "reel_video_view")
-        private val FACEBOOK_NON_REELS_LABELS = listOf("home", "الرئيسية", "الصفحة الرئيسية", "profile", "messages", "search", "messenger", "marketplace")
+        private val FACEBOOK_REELS_LABELS = listOf("reels", "reels_video", "reels_tab", "reel_video_view", "ريلز", "مقاطع ريلز")
+        private val FACEBOOK_NON_REELS_LABELS = listOf("home", "الرئيسية", "الصفحة الرئيسية", "profile", "الملف الشخصي", "messages", "الرسائل", "search", "بحث", "messenger", "marketplace", "السوق")
 
         private val INSTAGRAM_REELS_HEADER_LABELS = listOf("reels", "reels_video")
         private val FACEBOOK_REELS_HEADER_LABELS = listOf("reels", "reels_video")
@@ -928,7 +916,6 @@ class MindGuardAccessibilityService : AccessibilityService() {
         private const val USAGE_STATS_LOOKBACK_MS = 60 * 60 * 1000L
         private const val FOREGROUND_UNKNOWN_GRACE_MS = 3_000L
         private const val FROZEN_HOME_ACTION_COOLDOWN_MS = 300L
-        private const val BLOCK_ACTION_COOLDOWN_MS = 700L
         private const val BLOCK_SUPPRESSION_MS = 900L
         private const val ACCESSIBILITY_NOTIFICATION_TIMEOUT_MS = 100L
         private const val MIN_VIEWER_HEIGHT_FRACTION = 0.65f
