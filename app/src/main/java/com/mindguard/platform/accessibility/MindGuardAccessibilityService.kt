@@ -7,9 +7,11 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -23,11 +25,15 @@ import java.time.LocalDate
 
 class MindGuardAccessibilityService : AccessibilityService() {
     private var trackedPackage: String? = null
-    private var lastReelsSignalAt = 0L
+    private var lastReelsConfirmedAt = 0L
     private var lastFrozenActionAt = 0L
+    private var lastUsageStatsCheckAt = 0L
+    private var cachedForegroundPackage: String? = null
+    private var lastBlockActionAt = 0L
     private var activeShortVideoPackage: String? = null
     private var overlayTargetPackage: String? = null
     private var suppressReelsUntil = 0L
+    private val usageAccumulator = ReelsUsageAccumulator()
     private var reelsOverlay: View? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val usageStatsManager by lazy {
@@ -36,20 +42,19 @@ class MindGuardAccessibilityService : AccessibilityService() {
     private val reelsMonitor = object : Runnable {
         override fun run() {
             val packageName = activeShortVideoPackage ?: return
-            val now = System.currentTimeMillis()
+            val now = SystemClock.elapsedRealtime()
             if (!isPackageInForeground(packageName, now)) {
-                flushTrackedReelsSeconds()
+                flushTrackedReelsSeconds(now)
                 activeShortVideoPackage = null
                 resetTrackedReelsSession()
                 return
             }
 
             recordReelsSeconds(now)
-            lastReelsSignalAt = now
             if (ProtectionPreferences.isReelsEnabled(this@MindGuardAccessibilityService, packageName) &&
                 hasExceededReelsLimit(packageName)
             ) {
-                showReelsOverlay(packageName)
+                blockReelsSurface(packageName)
                 return
             }
             mainHandler.postDelayed(this, REELS_MONITOR_INTERVAL_MS)
@@ -70,32 +75,33 @@ class MindGuardAccessibilityService : AccessibilityService() {
             flags = AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
                     AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                     AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
-            notificationTimeout = 200
+            notificationTimeout = ACCESSIBILITY_NOTIFICATION_TIMEOUT_MS
         })
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val packageName = event?.packageName?.toString() ?: return
-        if (packageName == applicationContext.packageName) return
-        if (System.currentTimeMillis() < suppressReelsUntil) return
+        val now = SystemClock.elapsedRealtime()
+        if (packageName == applicationContext.packageName) {
+            if (activeShortVideoPackage != null) endReelsSession()
+            return
+        }
+        if (now < suppressReelsUntil) return
 
-        if (trackedPackage != null && trackedPackage != packageName) {
-            flushTrackedReelsSeconds()
+        if (activeShortVideoPackage != null && activeShortVideoPackage != packageName) {
+            endReelsSession()
+        } else if (trackedPackage != null && trackedPackage != packageName) {
+            flushTrackedReelsSeconds(now)
             resetTrackedReelsSession()
         }
-        val reelsSurface = isShortVideoSurface(event, packageName)
-        updateUsage(packageName, reelsSurface)
 
         if (ProtectionPreferences.isFrozen(this, packageName)) {
             removeReelsOverlay()
             mainHandler.removeCallbacks(reelsMonitor)
-            if (activeShortVideoPackage == packageName) {
-                flushTrackedReelsSeconds()
-                activeShortVideoPackage = null
-                resetTrackedReelsSession()
+            if (activeShortVideoPackage == packageName || trackedPackage == packageName) {
+                endReelsSession()
             }
-            val now = System.currentTimeMillis()
-            if (now - lastFrozenActionAt > 200L) {
+            if (lastFrozenActionAt == 0L || now - lastFrozenActionAt > FROZEN_HOME_ACTION_COOLDOWN_MS) {
                 lastFrozenActionAt = now
                 performGlobalAction(GLOBAL_ACTION_HOME)
             }
@@ -109,26 +115,25 @@ class MindGuardAccessibilityService : AccessibilityService() {
             hasExceededReelsLimit(packageName) &&
             isReelsEntryClick(event, packageName)
         ) {
-            // User tried to open Reels but limit exceeded — block entry silently
-            performGlobalAction(GLOBAL_ACTION_BACK)
-            suppressReelsUntil = System.currentTimeMillis() + 100L // Reduced debounce for faster response
+            // Stop the navigation before Reels opens; a single exit action prevents double-BACK.
+            exitReelsImmediately(packageName)
             return
+        }
+
+        val reelsSurface = isShortVideoSurface(event, packageName)
+        if (reelsSurface && ProtectionPreferences.isReelsEnabled(this, packageName)) {
+            updateUsage(packageName, now)
+        } else if (activeShortVideoPackage == packageName) {
+            endReelsSession()
         }
 
         if (!reelsSurface || !ProtectionPreferences.isReelsEnabled(this, packageName)) {
-            if (activeShortVideoPackage == packageName) mainHandler.removeCallbacks(reelsMonitor)
             return
         }
 
-        // Immediate check: if limit already exceeded
         if (hasExceededReelsLimit(packageName)) {
-            // Facebook: no overlay — just exit the Reels screen with BACK
-            if (isFacebookPackage(packageName)) {
-                performGlobalAction(GLOBAL_ACTION_BACK)
-                suppressReelsUntil = System.currentTimeMillis() + 100L
-                return
-            }
-            showReelsOverlay(packageName)
+            blockReelsSurface(packageName)
+            return
         }
 
         mainHandler.removeCallbacks(reelsMonitor)
@@ -199,46 +204,20 @@ class MindGuardAccessibilityService : AccessibilityService() {
         return usedSeconds >= limit * 60
     }
 
-    private fun updateUsage(packageName: String, reelsSurface: Boolean) {
-        // Ignore events outside the confirmed Reels surface. Accessibility can
-        // emit short-lived non-Reels events while the Reels screen is still visible.
-        if (!reelsSurface) return
-
-        val nowMillis = System.currentTimeMillis()
-        val isNewReelsSession = trackedPackage != packageName ||
-                nowMillis - lastReelsSignalAt > REELS_SESSION_GAP_MS
-        if (isNewReelsSession) {
-            if (trackedPackage != null) flushTrackedReelsSeconds()
-            trackedPackage = packageName
-            lastReelsSignalAt = nowMillis
-
-            // Immediate check when entering reels: if limit already exceeded, block immediately
-            if (ProtectionPreferences.isReelsEnabled(this, packageName) && hasExceededReelsLimit(packageName)) {
-                if (isFacebookPackage(packageName)) {
-                    performGlobalAction(GLOBAL_ACTION_BACK)
-                    suppressReelsUntil = System.currentTimeMillis() + 100L
-                    return
-                }
-                showReelsOverlay(packageName)
-            }
-            return
-        }
-
-        recordReelsSeconds(nowMillis)
-        lastReelsSignalAt = nowMillis
-
-        if (!ProtectionPreferences.isReelsEnabled(this, packageName)) {
+    private fun updateUsage(packageName: String, nowMillis: Long) {
+        if (trackedPackage != packageName) {
+            if (trackedPackage != null) flushTrackedReelsSeconds(nowMillis)
             resetTrackedReelsSession()
-            return
+            trackedPackage = packageName
+            usageAccumulator.start(nowMillis)
+        } else {
+            recordReelsSeconds(nowMillis)
         }
     }
 
     private fun recordReelsSeconds(nowMillis: Long) {
         val packageName = trackedPackage ?: return
-        val elapsedSeconds = ((nowMillis - lastReelsSignalAt) / 1000L)
-            .coerceAtLeast(0L)
-            .coerceAtMost(REELS_SESSION_GAP_MS / 1000L)
-            .toInt()
+        val elapsedSeconds = usageAccumulator.consumeWholeSeconds(nowMillis)
         if (elapsedSeconds <= 0 || !ProtectionPreferences.isReelsEnabled(this, packageName)) return
         val period = if (ProtectionPreferences.arePeriodsEnabled(this, packageName)) {
             ProtectionPreferences.currentPeriod(this, packageName) ?: return
@@ -252,14 +231,15 @@ class MindGuardAccessibilityService : AccessibilityService() {
         )
     }
 
-    private fun flushTrackedReelsSeconds() {
-        if (trackedPackage == null || lastReelsSignalAt == 0L) return
-        recordReelsSeconds(System.currentTimeMillis())
+    private fun flushTrackedReelsSeconds(nowMillis: Long = SystemClock.elapsedRealtime()) {
+        if (trackedPackage == null) return
+        recordReelsSeconds(nowMillis)
     }
 
     private fun resetTrackedReelsSession() {
         trackedPackage = null
-        lastReelsSignalAt = 0L
+        lastReelsConfirmedAt = 0L
+        usageAccumulator.reset()
     }
 
     /**
@@ -268,26 +248,29 @@ class MindGuardAccessibilityService : AccessibilityService() {
      * service-owned accessibility root.
      */
     private fun isPackageInForeground(packageName: String, now: Long): Boolean {
-        // Query daily usage stats to find the most recently used package.
-        val recentStats = runCatching {
-            usageStatsManager.queryUsageStats(
-                UsageStatsManager.INTERVAL_DAILY,
-                now - USAGE_STATS_LOOKBACK_MS,
-                now
-            )
-        }.getOrNull().orEmpty()
+        val rootPackage = runCatching {
+            rootInActiveWindow?.packageName?.toString()
+        }.getOrNull()
+        if (!rootPackage.isNullOrBlank()) return rootPackage == packageName
 
-        val latestUsedPackage = recentStats
-            .filter { it.lastTimeUsed > 0L }
-            .maxByOrNull { it.lastTimeUsed }
-            ?.packageName
-
-        if (latestUsedPackage != null && recentStats.isNotEmpty()) {
-            return latestUsedPackage == packageName
+        // UsageStats is a fallback only when Android exposes no accessibility root.
+        if (lastUsageStatsCheckAt == 0L || now - lastUsageStatsCheckAt >= USAGE_STATS_CACHE_MS) {
+            val wallNow = System.currentTimeMillis()
+            val recentStats = runCatching {
+                usageStatsManager.queryUsageStats(
+                    UsageStatsManager.INTERVAL_DAILY,
+                    wallNow - USAGE_STATS_LOOKBACK_MS,
+                    wallNow
+                )
+            }.getOrNull().orEmpty()
+            cachedForegroundPackage = recentStats
+                .filter { it.lastTimeUsed > 0L }
+                .maxByOrNull { it.lastTimeUsed }
+                ?.packageName
+            lastUsageStatsCheckAt = now
         }
-
-        // Fall back to the accessibility root when usage stats are unavailable.
-        return rootInActiveWindow?.packageName?.toString() == packageName
+        return cachedForegroundPackage?.let { it == packageName }
+            ?: (now - lastReelsConfirmedAt <= FOREGROUND_UNKNOWN_GRACE_MS)
     }
 
     private fun isShortVideoSurface(event: AccessibilityEvent, packageName: String): Boolean {
@@ -312,9 +295,10 @@ class MindGuardAccessibilityService : AccessibilityService() {
             return false
         }
 
-        // Stay on the Reels surface briefly to avoid flicker during transitions.
-        val now = System.currentTimeMillis()
-        if (activeShortVideoPackage == packageName && now - lastReelsSignalAt < REELS_SESSION_GAP_MS) {
+        // Ignore brief accessibility-tree gaps, but never let an explicit Home/Profile
+        // tab click inherit the previous Reels state.
+        val now = SystemClock.elapsedRealtime()
+        if (activeShortVideoPackage == packageName && now - lastReelsConfirmedAt < DETECTION_GRACE_MS) {
             return true
         }
 
@@ -332,8 +316,9 @@ class MindGuardAccessibilityService : AccessibilityService() {
 
         if (detected) {
             activeShortVideoPackage = packageName
+            lastReelsConfirmedAt = now
         } else if (activeShortVideoPackage == packageName) {
-            // We were tracking this app but detection no longer confirms Reels.
+            if (now - lastReelsConfirmedAt <= DETECTION_GRACE_MS) return true
             endReelsSession()
         }
         return detected
@@ -368,17 +353,23 @@ class MindGuardAccessibilityService : AccessibilityService() {
         root: AccessibilityNodeInfo?,
         clickedText: String
     ): Boolean {
-        if (TIKTOK_VIEW_IDS.any { source?.viewIdResourceName?.toString()?.lowercase()?.contains(it) == true }) {
-            return true
-        }
-        // A strong, package-specific reel label click always means Reels.
-        if (clickedText.isNotEmpty() && TIKTOK_REELS_LABELS.any(clickedText::contains)) return true
-
         val contentRoot = root ?: source
         if (contentRoot != null) {
-            if (containsAnyLabel(contentRoot, TIKTOK_NON_REELS_SCREEN_LABELS, 0)) return false
-            if (containsAnyLabel(contentRoot, TIKTOK_REELS_LABELS, 0)) return true
-            if (containsTikTokVideoContainer(contentRoot, 0)) return true
+            // Text can remain in hidden tabs, so only a selected non-feed tab is decisive.
+            if (containsAnySelectedLabel(contentRoot, TIKTOK_NON_REELS_SCREEN_LABELS, 0)) return false
+            val sourceViewId = source?.viewIdResourceName?.lowercase().orEmpty()
+            if ((TIKTOK_PLAYER_VIEW_IDS.any(sourceViewId::contains) && source != null && isLargeViewerNode(source)) ||
+                containsTikTokVideoContainer(contentRoot, 0)
+            ) return true
+            val feedTabSelected = containsAnySelectedLabel(contentRoot, TIKTOK_REELS_LABELS, 0)
+            val feedLabelVisible = containsAnyLabel(contentRoot, TIKTOK_REELS_LABELS, 0)
+            val hasFeedContainer = containsTikTokFeedContainer(contentRoot, 0)
+            val hasVideoActions = containsAnyLabel(contentRoot, TIKTOK_VIDEO_ACTION_LABELS, 0)
+            val feedScreenConfirmed = feedTabSelected || feedLabelVisible ||
+                    (clickedText.isNotEmpty() && TIKTOK_REELS_LABELS.any(clickedText::contains))
+            if (hasFeedContainer && feedScreenConfirmed &&
+                (hasVideoActions || event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED)
+            ) return true
         }
         // No specific Reels indicator found — this is not a Reels surface (e.g., Profile, Inbox, Search).
         return false
@@ -390,18 +381,17 @@ class MindGuardAccessibilityService : AccessibilityService() {
         root: AccessibilityNodeInfo?,
         clickedText: String
     ): Boolean {
-        // Only strict Reels tab indicators — never match the main feed/home screen.
-        if (INSTAGRAM_REELS_VIEW_IDS.any { source?.viewIdResourceName?.toString()?.lowercase()?.contains(it) == true }) {
+        // A Reels tray can exist on Instagram Home; only player/viewer IDs are strong.
+        if (source != null && isLargeReelsView(source, INSTAGRAM_REELS_VIEW_IDS)) {
             return true
         }
-        if (clickedText.isNotEmpty() && INSTAGRAM_REELS_LABELS.any(clickedText::contains)) return true
         val contentRoot = root ?: source ?: return false
-        // Require the Reels tab to be SELECTED (active bottom-nav tab), not just present on screen.
         if (containsAnySelectedLabel(contentRoot, INSTAGRAM_REELS_LABELS, 0)) return true
         if (containsInstagramReelsContainer(contentRoot, 0)) return true
-        // Also check for Reels player/fragment directly in the tree
         if (containsAnyLabel(contentRoot, INSTAGRAM_REELS_HEADER_LABELS, 0) &&
-            containsAnyLabel(contentRoot, reelActionLabels, 0)) return true
+            containsMultipleLabels(contentRoot, reelActionLabels, 2) &&
+            containsVideoViewerStructure(contentRoot, 0)
+        ) return true
         return false
     }
 
@@ -411,16 +401,15 @@ class MindGuardAccessibilityService : AccessibilityService() {
         root: AccessibilityNodeInfo?,
         clickedText: String
     ): Boolean {
-        if (FACEBOOK_REELS_VIEW_IDS.any { source?.viewIdResourceName?.toString()?.lowercase()?.contains(it) == true }) {
+        if (source != null && isLargeReelsView(source, FACEBOOK_REELS_VIEW_IDS)) {
             return true
         }
-        if (clickedText.isNotEmpty() && FACEBOOK_REELS_LABELS.any(clickedText::contains)) return true
         val contentRoot = root ?: source ?: return false
         if (containsAnySelectedLabel(contentRoot, FACEBOOK_REELS_LABELS, 0)) return true
         if (containsFacebookReelsContainer(contentRoot, 0)) return true
-        // The Reels viewer always shows the vertical action bar plus a Reels title.
         return containsAnyLabel(contentRoot, FACEBOOK_REELS_HEADER_LABELS, 0) &&
-                containsAnyLabel(contentRoot, reelActionLabels, 0)
+                containsMultipleLabels(contentRoot, reelActionLabels, 2) &&
+                containsVideoViewerStructure(contentRoot, 0)
     }
 
     /** True when any node in the tree carries one of the given labels. */
@@ -443,6 +432,24 @@ class MindGuardAccessibilityService : AccessibilityService() {
         for (index in 0 until node.childCount) {
             val child = node.getChild(index) ?: continue
             if (containsAnySelectedLabel(child, labels, depth + 1)) return true
+        }
+        return false
+    }
+
+    private fun containsMultipleLabels(
+        node: AccessibilityNodeInfo,
+        labels: List<String>,
+        requiredMatches: Int,
+        depth: Int = 0,
+        matchedLabels: MutableSet<String> = mutableSetOf()
+    ): Boolean {
+        if (depth > 20) return false
+        val value = "${node.text ?: ""} ${node.contentDescription ?: ""}".lowercase()
+        labels.filterTo(matchedLabels) { value.contains(it) }
+        if (matchedLabels.size >= requiredMatches) return true
+        for (index in 0 until node.childCount) {
+            val child = node.getChild(index) ?: continue
+            if (containsMultipleLabels(child, labels, requiredMatches, depth + 1, matchedLabels)) return true
         }
         return false
     }
@@ -470,9 +477,11 @@ class MindGuardAccessibilityService : AccessibilityService() {
     private fun containsTikTokVideoContainer(node: AccessibilityNodeInfo, depth: Int): Boolean {
         if (depth > 20) return false
         val viewId = node.viewIdResourceName?.lowercase().orEmpty()
-        if (TIKTOK_VIEW_IDS.any(viewId::contains)) return true
+        if (TIKTOK_PLAYER_VIEW_IDS.any(viewId::contains) && isLargeViewerNode(node)) return true
         val className = node.className?.toString()?.lowercase().orEmpty()
-        if (className.contains("videoview", ignoreCase = true) || className.contains("player", ignoreCase = true)) return true
+        if ((className.contains("videoview", ignoreCase = true) || className.contains("player", ignoreCase = true)) &&
+            isLargeViewerNode(node)
+        ) return true
         for (index in 0 until node.childCount) {
             val child = node.getChild(index) ?: continue
             if (containsTikTokVideoContainer(child, depth + 1)) return true
@@ -480,10 +489,20 @@ class MindGuardAccessibilityService : AccessibilityService() {
         return false
     }
 
+    private fun containsTikTokFeedContainer(node: AccessibilityNodeInfo, depth: Int): Boolean {
+        if (depth > 16) return false
+        val viewId = node.viewIdResourceName?.lowercase().orEmpty()
+        if (TIKTOK_FEED_CONTAINER_VIEW_IDS.any(viewId::contains)) return true
+        for (index in 0 until node.childCount) {
+            val child = node.getChild(index) ?: continue
+            if (containsTikTokFeedContainer(child, depth + 1)) return true
+        }
+        return false
+    }
+
     private fun containsInstagramReelsContainer(node: AccessibilityNodeInfo, depth: Int): Boolean {
         if (depth > 20) return false
-        val viewId = (node.viewIdResourceName ?: "").lowercase()
-        if (INSTAGRAM_REELS_VIEW_IDS.any(viewId::contains)) return true
+        if (isLargeReelsView(node, INSTAGRAM_REELS_VIEW_IDS)) return true
         for (index in 0 until node.childCount) {
             val child = node.getChild(index) ?: continue
             if (containsInstagramReelsContainer(child, depth + 1)) return true
@@ -493,13 +512,48 @@ class MindGuardAccessibilityService : AccessibilityService() {
 
     private fun containsFacebookReelsContainer(node: AccessibilityNodeInfo, depth: Int): Boolean {
         if (depth > 20) return false
-        val viewId = node.viewIdResourceName?.lowercase().orEmpty()
-        if (FACEBOOK_REELS_VIEW_IDS.any(viewId::contains)) return true
+        if (isLargeReelsView(node, FACEBOOK_REELS_VIEW_IDS)) return true
         val className = node.className?.toString()?.lowercase().orEmpty()
-        if (className.contains("reels") && (className.contains("video") || className.contains("clip"))) return true
+        if (className.contains("reels") &&
+            listOf("player", "viewer", "fragment", "surface").any(className::contains) &&
+            isLargeViewerNode(node)
+        ) return true
         for (index in 0 until node.childCount) {
             val child = node.getChild(index) ?: continue
             if (containsFacebookReelsContainer(child, depth + 1)) return true
+        }
+        return false
+    }
+
+    private fun isLargeReelsView(node: AccessibilityNodeInfo, viewIdPatterns: List<String>): Boolean {
+        val viewId = node.viewIdResourceName?.lowercase().orEmpty()
+        return viewIdPatterns.any(viewId::contains) && isLargeViewerNode(node)
+    }
+
+    private fun isLargeViewerNode(node: AccessibilityNodeInfo): Boolean {
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        val metrics = resources.displayMetrics
+        return bounds.height().toFloat() >= metrics.heightPixels * MIN_VIEWER_HEIGHT_FRACTION &&
+                bounds.width().toFloat() >= metrics.widthPixels * MIN_VIEWER_WIDTH_FRACTION
+    }
+
+    /** Confirms a large player/viewer before using a Reels header as fallback evidence. */
+    private fun containsVideoViewerStructure(node: AccessibilityNodeInfo, depth: Int): Boolean {
+        if (depth > 16) return false
+        val viewId = node.viewIdResourceName?.lowercase().orEmpty()
+        val className = node.className?.toString()?.lowercase().orEmpty()
+        val hasReelsSpecificId = (viewId.contains("reels") || viewId.contains("reel") || viewId.contains("clips")) &&
+                listOf("player", "viewer", "video", "fragment", "root", "surface", "container")
+                    .any(viewId::contains)
+        val isMediaPlayerClass = listOf(
+            "videoview", "videoplayer", "exoplayer", "surfaceview", "textureview"
+        ).any(className::contains)
+        val looksLikePlayer = hasReelsSpecificId || isMediaPlayerClass
+        if (looksLikePlayer && isLargeViewerNode(node)) return true
+        for (index in 0 until node.childCount) {
+            val child = node.getChild(index) ?: continue
+            if (containsVideoViewerStructure(child, depth + 1)) return true
         }
         return false
     }
@@ -526,37 +580,14 @@ class MindGuardAccessibilityService : AccessibilityService() {
         )
         val hasShortVideoLabel = shortVideoKeywords.any { eventText.contains(it) }
 
-        val commonViewIdPatterns = listOf(
-            "reel", "short", "shorts", "reels", "video_feed", "feed_video",
-            "video_player", "player_view", "video_view", "media_view",
-            "aweme", "clip", "clips", "vertical_video"
-        )
-        val hasMatchingViewId = commonViewIdPatterns.any { viewId.contains(it) }
-
-        val commonClassPatterns = listOf(
-            "reel", "short", "shorts", "videoview", "videoplayer", "mediaplayer",
-            "exoplayer", "videocontroller", "feed", "aweme", "clip"
-        )
-        val hasMatchingClassName = commonClassPatterns.any { className.contains(it) }
-
-        val isVideoFeedEvent = event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED &&
-            (hasMatchingViewId || hasMatchingClassName || hasShortVideoLabel)
-
-        val isReelsTabClick = event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED && hasShortVideoLabel
+        val specificShortVideoPatterns = listOf("reel", "short", "shorts", "aweme", "vertical_video", "clips")
+        val hasSpecificViewId = specificShortVideoPatterns.any(viewId::contains)
+        val hasSpecificClassName = specificShortVideoPatterns.any(className::contains)
 
         val root = rootInActiveWindow
         val hasVideoStructure = root != null && hasVideoFeedStructure(root, 0)
-
-        val signalCount = listOf(
-            hasShortVideoLabel,
-            hasMatchingViewId,
-            hasMatchingClassName,
-            isVideoFeedEvent,
-            isReelsTabClick,
-            hasVideoStructure
-        ).count { it }
-
-        return signalCount >= 2
+        // Generic feed/video IDs and scroll events are too common to be proof by themselves.
+        return hasVideoStructure && (hasShortVideoLabel || hasSpecificViewId || hasSpecificClassName)
     }
 
     private fun hasVideoFeedStructure(node: AccessibilityNodeInfo, depth: Int): Boolean {
@@ -698,35 +729,17 @@ class MindGuardAccessibilityService : AccessibilityService() {
             setOnClickListener {
                 val targetPackage = overlayTargetPackage
                 removeReelsOverlay()
+                mainHandler.removeCallbacks(reelsMonitor)
                 resetTrackedReelsSession()
                 activeShortVideoPackage = null
-                suppressReelsUntil = System.currentTimeMillis() + 1500L
+                suppressReelsUntil = SystemClock.elapsedRealtime() + BLOCK_SUPPRESSION_MS
                 overlayTargetPackage = null
-
-                mainHandler.postDelayed({
-                    if (isTikTok(targetPackage)) {
-                        performGlobalAction(GLOBAL_ACTION_HOME)
-                    } else {
-                        val returnedToHome = clickHomeInCurrentWindow()
-                        if (!returnedToHome) {
-                            val launchIntent = targetPackage?.let {
-                                packageManager.getLaunchIntentForPackage(it)
-                            }
-                            val started = launchIntent?.let {
-                                it.addFlags(
-                                    android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
-                                            android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                                            android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP
-                                )
-                                runCatching {
-                                    startActivity(it)
-                                    true
-                                }.getOrDefault(false)
-                            } ?: false
-                            if (!started) performGlobalAction(GLOBAL_ACTION_BACK)
-                        }
-                    }
-                }, 10L)
+                val exited = if (isTikTok(targetPackage)) {
+                    performGlobalAction(GLOBAL_ACTION_HOME)
+                } else {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                }
+                if (!exited) performGlobalAction(GLOBAL_ACTION_HOME)
             }
         }
 
@@ -768,29 +781,6 @@ class MindGuardAccessibilityService : AccessibilityService() {
         reelsOverlay = null
     }
 
-    private fun clickHomeInCurrentWindow(): Boolean {
-        val root = rootInActiveWindow ?: return false
-        return clickHomeNode(root, 0)
-    }
-
-    private fun clickHomeNode(node: AccessibilityNodeInfo, depth: Int): Boolean {
-        if (depth > 20) return false
-        val label = "${node.text ?: ""} ${node.contentDescription ?: ""}".lowercase()
-        val isHome = listOf("home", "الرئيسية", "الصفحة الرئيسية").any(label::contains)
-        if (isHome && node.isVisibleToUser) {
-            if (node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
-            val parent = node.parent
-            if (parent != null && parent.isVisibleToUser && parent.isClickable) {
-                return parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            }
-        }
-        for (index in 0 until node.childCount) {
-            val child = node.getChild(index) ?: continue
-            if (clickHomeNode(child, depth + 1)) return true
-        }
-        return false
-    }
-
     override fun onInterrupt() {
         mainHandler.removeCallbacksAndMessages(null)
         removeReelsOverlay()
@@ -810,6 +800,32 @@ class MindGuardAccessibilityService : AccessibilityService() {
     /** True when the package is Facebook (main or Lite) — Facebook never shows overlay, only BACK exit. */
     private fun isFacebookPackage(packageName: String): Boolean {
         return packageName == FACEBOOK_PACKAGE || packageName == FACEBOOK_LITE_PACKAGE
+    }
+
+    private fun blockReelsSurface(packageName: String) {
+        mainHandler.removeCallbacks(reelsMonitor)
+        if (isFacebookPackage(packageName)) {
+            exitReelsImmediately(packageName)
+        } else {
+            showReelsOverlay(packageName)
+        }
+    }
+
+    private fun exitReelsImmediately(packageName: String) {
+        val now = SystemClock.elapsedRealtime()
+        suppressReelsUntil = now + BLOCK_SUPPRESSION_MS
+        if (lastBlockActionAt != 0L && now - lastBlockActionAt < BLOCK_ACTION_COOLDOWN_MS) return
+        lastBlockActionAt = now
+        mainHandler.removeCallbacks(reelsMonitor)
+        if (trackedPackage == packageName || activeShortVideoPackage == packageName) {
+            endReelsSession()
+        }
+        val exited = if (isTikTok(packageName)) {
+            performGlobalAction(GLOBAL_ACTION_HOME)
+        } else {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+        }
+        if (!exited) performGlobalAction(GLOBAL_ACTION_HOME)
     }
 
     private class OverlayWaveView(
@@ -880,9 +896,18 @@ class MindGuardAccessibilityService : AccessibilityService() {
         )
 
         // Common short-video keywords for label detection
-        private val TIKTOK_REELS_LABELS = listOf("reels", "reels_video", "for_you", "following", "foryou")
-        private val TIKTOK_NON_REELS_SCREEN_LABELS = listOf("inbox", "profile", "settings", "search", "messages")
-        private val TIKTOK_NON_REELS_LABELS = listOf("inbox", "profile", "messages", "search", "settings", "home", "الرئيسية", "الصفحة الرئيسية", "explore", "اكتشف")
+        private val TIKTOK_REELS_LABELS = listOf(
+            "reels", "reels_video", "for_you", "for you", "foryou", "following", "لك", "متابعة", "أتابعه"
+        )
+        private val TIKTOK_VIDEO_ACTION_LABELS = listOf("like", "comment", "share", "إعجاب", "أعجبني", "تعليق", "مشاركة")
+        private val TIKTOK_NON_REELS_SCREEN_LABELS = listOf(
+            "inbox", "profile", "settings", "search", "messages", "الرسائل", "الملف الشخصي", "الإعدادات", "البحث"
+        )
+        // TikTok's Home tab is its vertical video feed, so it must not be treated as non-Reels.
+        private val TIKTOK_NON_REELS_LABELS = listOf(
+            "inbox", "profile", "messages", "search", "settings", "explore", "discover", "اكتشف",
+            "الرسائل", "الملف الشخصي", "الإعدادات", "البحث"
+        )
 
         private val INSTAGRAM_REELS_LABELS = listOf("reels", "reels_tab", "reel_video", "clips")
         private val INSTAGRAM_NON_REELS_LABELS = listOf("home", "الرئيسية", "الصفحة الرئيسية", "profile", "profile_tab", "dm", "messages", "search", "explore", "discover")
@@ -893,11 +918,21 @@ class MindGuardAccessibilityService : AccessibilityService() {
         private val INSTAGRAM_REELS_HEADER_LABELS = listOf("reels", "reels_video")
         private val FACEBOOK_REELS_HEADER_LABELS = listOf("reels", "reels_video")
 
-        private val reelActionLabels = listOf("watch", "شاهد", "تفضل", "play", "عب")
+        private val reelActionLabels = listOf(
+            "like", "comment", "share", "send", "تعليق", "مشاركة", "إعجاب", "أعجبني", "أرسل"
+        )
 
-        private const val REELS_SESSION_GAP_MS = 500L
-        private const val REELS_MONITOR_INTERVAL_MS = 50L
-        private const val USAGE_STATS_LOOKBACK_MS = 24 * 60 * 60 * 1000L
+        private const val DETECTION_GRACE_MS = 1_200L
+        private const val REELS_MONITOR_INTERVAL_MS = 250L
+        private const val USAGE_STATS_CACHE_MS = 3_000L
+        private const val USAGE_STATS_LOOKBACK_MS = 60 * 60 * 1000L
+        private const val FOREGROUND_UNKNOWN_GRACE_MS = 3_000L
+        private const val FROZEN_HOME_ACTION_COOLDOWN_MS = 300L
+        private const val BLOCK_ACTION_COOLDOWN_MS = 700L
+        private const val BLOCK_SUPPRESSION_MS = 900L
+        private const val ACCESSIBILITY_NOTIFICATION_TIMEOUT_MS = 100L
+        private const val MIN_VIEWER_HEIGHT_FRACTION = 0.65f
+        private const val MIN_VIEWER_WIDTH_FRACTION = 0.45f
 
         // YouTube Shorts view IDs
         private val YOUTUBE_SHORTS_VIEW_IDS = listOf(
@@ -908,41 +943,36 @@ class MindGuardAccessibilityService : AccessibilityService() {
         )
 
         // TikTok view IDs (com.zhiliaoapp.musically, com.ss.android.ugc.trill, com.zhiliaoapp.musically.go)
-        private val TIKTOK_VIEW_IDS = listOf(
+        private val TIKTOK_PLAYER_VIEW_IDS = listOf(
             "video_view",
             "video_container",
             "player_container",
-            "recommend_list_view",
-            "feed_view",
             "aweme_detail",
             "video_root",
             "detail_video_view",
             "player_view"
         )
+        private val TIKTOK_FEED_CONTAINER_VIEW_IDS = listOf("recommend_list_view", "feed_view")
 
         // Instagram Reels view IDs (com.instagram.android & com.instagram.lite)
         private val INSTAGRAM_REELS_VIEW_IDS = listOf(
-            "reels_container",
             "reel_video_view",
             "reels_video_view",
             "clips_video_view",
-            "reels_media_view",
             "reels_fragment_container",
-            "reels_tray_container",
             "reels_root_view",
-            "reels_player_view"
+            "reels_player_view",
+            "reels_viewer",
+            "clips_viewer"
         )
 
         // Facebook Reels view IDs (com.facebook.katana & com.facebook.lite)
         private val FACEBOOK_REELS_VIEW_IDS = listOf(
             "reels_video_view",
-            "reels_container",
-            "video_player",
             "reels_fragment_root",
             "reels_player",
-            "reels_root",
-            "video_container",
-            "reels_surface_view"
+            "reels_surface_view",
+            "reels_viewer"
         )
     }
 }
