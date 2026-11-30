@@ -90,7 +90,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
             val source = event.source
             val signature = "${packageName}|${event.contentChangeTypes}|" +
-                    "${source?.viewIdResourceName.orEmpty()}|${source?.className.orEmpty()}"
+                    "${source?.viewIdResourceName.orEmpty()}|${source?.className?.toString().orEmpty()}"
             if (signature == lastContentChangeSignature &&
                 now - lastContentChangeAt < CONTENT_CHANGE_DEBOUNCE_MS
             ) return
