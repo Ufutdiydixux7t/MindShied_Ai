@@ -2,14 +2,14 @@ package com.mindguard.platform.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.usage.UsageStatsManager
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.PixelFormat
 import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
-import android.app.usage.UsageStatsManager
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -139,15 +139,10 @@ class MindGuardAccessibilityService : AccessibilityService() {
      * Checks if the click event is on a Reels entry point (tab, icon, button).
      * Returns true when the user is trying to navigate INTO the Reels surface.
      */
-    /**
-     * Checks if the click event is on a Reels entry point (tab, icon, button).
-     * Returns true when the user is trying to navigate INTO the Reels surface.
-     */
     private fun isReelsEntryClick(event: AccessibilityEvent, packageName: String): Boolean {
         val source = event.source
-        val text = "${event.text.joinToString(" ")} ${event.contentDescription ?: ""} ${source?.text ?: ""} ${source?.contentDescription ?: ""}".toString().lowercase()
-        val viewId = (source?.viewIdResourceName ?: "").toString().lowercase()
-        val className = (source?.className ?: "").toString().lowercase()
+        val text = "${event.text.joinToString(" ")} ${event.contentDescription ?: ""} ${source?.text ?: ""} ${source?.contentDescription ?: ""}".lowercase()
+        val viewId = (source?.viewIdResourceName ?: "").lowercase()
 
         return when (packageName) {
             TIKTOK_PACKAGE, TIKTOK_PACKAGE_ALT, TIKTOK_LITE_PACKAGE -> {
@@ -274,8 +269,6 @@ class MindGuardAccessibilityService : AccessibilityService() {
      */
     private fun isPackageInForeground(packageName: String, now: Long): Boolean {
         // Query daily usage stats to find the most recently used package.
-        // This is the modern replacement for the deprecated MOVE_TO_FOREGROUND /
-        // MOVE_TO_BACKGROUND usage events.
         val recentStats = runCatching {
             usageStatsManager.queryUsageStats(
                 UsageStatsManager.INTERVAL_DAILY,
@@ -308,7 +301,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
                 append(source?.contentDescription ?: "")
                 append(' ')
                 append(source?.text ?: "")
-            }.toString().lowercase()
+            }.lowercase()
         } else ""
 
         // Leaving the Reels surface: the user tapped Inbox / Profile / Search, etc.
@@ -320,8 +313,6 @@ class MindGuardAccessibilityService : AccessibilityService() {
         }
 
         // Stay on the Reels surface briefly to avoid flicker during transitions.
-        // Re-run detection after the grace period expires so the user can leave Reels
-        // (e.g. navigate to Profile) without being stuck in Reels mode.
         val now = System.currentTimeMillis()
         if (activeShortVideoPackage == packageName && now - lastReelsSignalAt < REELS_SESSION_GAP_MS) {
             return true
@@ -408,7 +399,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
         // Require the Reels tab to be SELECTED (active bottom-nav tab), not just present on screen.
         if (containsAnySelectedLabel(contentRoot, INSTAGRAM_REELS_LABELS, 0)) return true
         if (containsInstagramReelsContainer(contentRoot, 0)) return true
-        // Also check for Reels player/fragment directly in the tree (like Facebook)
+        // Also check for Reels player/fragment directly in the tree
         if (containsAnyLabel(contentRoot, INSTAGRAM_REELS_HEADER_LABELS, 0) &&
             containsAnyLabel(contentRoot, reelActionLabels, 0)) return true
         return false
@@ -435,7 +426,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
     /** True when any node in the tree carries one of the given labels. */
     private fun containsAnyLabel(node: AccessibilityNodeInfo, labels: List<String>, depth: Int): Boolean {
         if (depth > 20) return false
-        val value = "${node.text ?: ""} ${node.contentDescription ?: ""}".toString().lowercase()
+        val value = "${node.text ?: ""} ${node.contentDescription ?: ""}".lowercase()
         if (value.isNotBlank() && labels.any(value::contains)) return true
         for (index in 0 until node.childCount) {
             val child = node.getChild(index) ?: continue
@@ -447,7 +438,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
     /** True when a node carrying one of the labels is selected (an active bottom-nav tab). */
     private fun containsAnySelectedLabel(node: AccessibilityNodeInfo, labels: List<String>, depth: Int): Boolean {
         if (depth > 20) return false
-        val value = "${node.text ?: ""} ${node.contentDescription ?: ""}".toString().lowercase()
+        val value = "${node.text ?: ""} ${node.contentDescription ?: ""}".lowercase()
         if (value.isNotBlank() && labels.any(value::contains) && node.isSelected) return true
         for (index in 0 until node.childCount) {
             val child = node.getChild(index) ?: continue
@@ -478,10 +469,9 @@ class MindGuardAccessibilityService : AccessibilityService() {
 
     private fun containsTikTokVideoContainer(node: AccessibilityNodeInfo, depth: Int): Boolean {
         if (depth > 20) return false
-        val viewId = (node.viewIdResourceName ?: "").toString().lowercase()
+        val viewId = node.viewIdResourceName?.lowercase().orEmpty()
         if (TIKTOK_VIEW_IDS.any(viewId::contains)) return true
-        // Also check for class names common in TikTok
-        val className = (node.className ?: "").toString().lowercase()
+        val className = node.className?.toString()?.lowercase().orEmpty()
         if (className.contains("videoview", ignoreCase = true) || className.contains("player", ignoreCase = true)) return true
         for (index in 0 until node.childCount) {
             val child = node.getChild(index) ?: continue
@@ -492,8 +482,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
 
     private fun containsInstagramReelsContainer(node: AccessibilityNodeInfo, depth: Int): Boolean {
         if (depth > 20) return false
-        val viewId = (node.viewIdResourceName ?: "").toString().lowercase()
-        // Only consider explicitly Reels view IDs; ignore generic video classes.
+        val viewId = (node.viewIdResourceName ?: "").lowercase()
         if (INSTAGRAM_REELS_VIEW_IDS.any(viewId::contains)) return true
         for (index in 0 until node.childCount) {
             val child = node.getChild(index) ?: continue
@@ -504,11 +493,9 @@ class MindGuardAccessibilityService : AccessibilityService() {
 
     private fun containsFacebookReelsContainer(node: AccessibilityNodeInfo, depth: Int): Boolean {
         if (depth > 20) return false
-        val viewId = (node.viewIdResourceName ?: "").toString().lowercase()
-        // Only match Facebook Reels-specific IDs, not general video IDs that appear on main feed
+        val viewId = node.viewIdResourceName?.lowercase().orEmpty()
         if (FACEBOOK_REELS_VIEW_IDS.any(viewId::contains)) return true
-        // Also check for class names common in Facebook Reels (but NOT "video" alone to avoid main feed)
-        val className = (node.className ?: "").toString().lowercase()
+        val className = node.className?.toString()?.lowercase().orEmpty()
         if (className.contains("reels") && (className.contains("video") || className.contains("clip"))) return true
         for (index in 0 until node.childCount) {
             val child = node.getChild(index) ?: continue
@@ -519,33 +506,26 @@ class MindGuardAccessibilityService : AccessibilityService() {
 
     /**
      * Generic detection for short video surfaces (Reels, Shorts, etc.) in ANY app.
-     * This uses text labels, view IDs, and class names that are common across
-     * short video platforms, allowing detection of unknown/new apps.
      */
     private fun isGenericShortVideoSurface(
         event: AccessibilityEvent,
         source: AccessibilityNodeInfo?,
         packageName: String
     ): Boolean {
-        // Skip our own app
         if (packageName == applicationContext.packageName) return false
-
-        // Skip known apps that have their own specific detection (already handled above)
         if (KNOWN_SHORT_VIDEO_PACKAGES.contains(packageName)) return false
 
         val sourceText = "${source?.text ?: ""} ${source?.contentDescription ?: ""} ${source?.viewIdResourceName ?: ""}"
-        val eventText = "${event.text.joinToString(" ")} ${event.contentDescription ?: ""} $sourceText".toString().lowercase()
-        val viewId = (source?.viewIdResourceName ?: "").toString().lowercase()
-        val className = (source?.className ?: "").toString().lowercase()
+        val eventText = "${event.text.joinToString(" ")} ${event.contentDescription ?: ""} $sourceText".lowercase()
+        val viewId = source?.viewIdResourceName?.lowercase().orEmpty()
+        val className = source?.className?.toString()?.lowercase().orEmpty()
 
-        // 1. Check for common short video text labels
         val shortVideoKeywords = listOf(
             "reels", "shorts", "short video", "reel", "الريلز", "ريلز", "مقاطع قصيرة",
             "short_video", "reel_video", "tiktok", "reel_player", "clips"
         )
         val hasShortVideoLabel = shortVideoKeywords.any { eventText.contains(it) }
 
-        // 2. Check for common view ID patterns across platforms
         val commonViewIdPatterns = listOf(
             "reel", "short", "shorts", "reels", "video_feed", "feed_video",
             "video_player", "player_view", "video_view", "media_view",
@@ -553,25 +533,20 @@ class MindGuardAccessibilityService : AccessibilityService() {
         )
         val hasMatchingViewId = commonViewIdPatterns.any { viewId.contains(it) }
 
-        // 3. Check for common class name patterns
         val commonClassPatterns = listOf(
             "reel", "short", "shorts", "videoview", "videoplayer", "mediaplayer",
             "exoplayer", "videocontroller", "feed", "aweme", "clip"
         )
         val hasMatchingClassName = commonClassPatterns.any { className.contains(it) }
 
-        // 4. Check for video-related accessibility events (scrolling in video feed)
         val isVideoFeedEvent = event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED &&
             (hasMatchingViewId || hasMatchingClassName || hasShortVideoLabel)
 
-        // 5. Check for click on reel/shorts tab/button
         val isReelsTabClick = event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED && hasShortVideoLabel
 
-        // 6. Check accessibility node tree for video-like structure
         val root = rootInActiveWindow
         val hasVideoStructure = root != null && hasVideoFeedStructure(root, 0)
 
-        // Combined decision: Strong signal if multiple indicators present
         val signalCount = listOf(
             hasShortVideoLabel,
             hasMatchingViewId,
@@ -581,21 +556,15 @@ class MindGuardAccessibilityService : AccessibilityService() {
             hasVideoStructure
         ).count { it }
 
-        // Require at least 2 signals for unknown apps to avoid false positives
         return signalCount >= 2
     }
 
-    /**
-     * Recursively checks if the accessibility tree has a video feed structure
-     * (e.g., RecyclerView/ListView with video items)
-     */
     private fun hasVideoFeedStructure(node: AccessibilityNodeInfo, depth: Int): Boolean {
         if (depth > 15) return false
 
-        val className = (node.className ?: "").toString().lowercase()
-        val viewId = (node.viewIdResourceName ?: "").toString().lowercase()
+        val className = node.className?.toString()?.lowercase().orEmpty()
+        val viewId = node.viewIdResourceName?.lowercase().orEmpty()
 
-        // Look for feed containers (RecyclerView, ListView, ViewPager, etc.)
         val isFeedContainer = className.contains("recyclerview") ||
             className.contains("listview") ||
             className.contains("viewpager") ||
@@ -605,7 +574,6 @@ class MindGuardAccessibilityService : AccessibilityService() {
             viewId.contains("recycler") ||
             viewId.contains("pager")
 
-        // Look for video player elements
         val isVideoElement = className.contains("videoview") ||
             className.contains("videoplayer") ||
             className.contains("mediaplayer") ||
@@ -615,13 +583,11 @@ class MindGuardAccessibilityService : AccessibilityService() {
             viewId.contains("video") ||
             viewId.contains("player")
 
-        // If we have both a feed container and video elements, it's likely a short video feed
         if (isFeedContainer) {
-            // Check children for video elements
             for (index in 0 until node.childCount) {
                 val child = node.getChild(index) ?: continue
-                val childClassName = (child.className ?: "").toString().lowercase()
-                val childViewId = (child.viewIdResourceName ?: "").toString().lowercase()
+                val childClassName = child.className?.toString()?.lowercase().orEmpty()
+                val childViewId = child.viewIdResourceName?.lowercase().orEmpty()
                 if (childClassName.contains("videoview") ||
                     childClassName.contains("videoplayer") ||
                     childClassName.contains("mediaplayer") ||
@@ -635,13 +601,12 @@ class MindGuardAccessibilityService : AccessibilityService() {
             }
         }
 
-        // If we found a video element, check if parent is a feed container
         if (isVideoElement) {
             var parent = node.parent
             var parentDepth = 0
             while (parent != null && parentDepth < 5) {
-                val parentClassName = (parent.className ?: "").toString().lowercase()
-                val parentViewId = (parent.viewIdResourceName ?: "").toString().lowercase()
+                val parentClassName = parent.className?.toString()?.lowercase().orEmpty()
+                val parentViewId = parent.viewIdResourceName?.lowercase().orEmpty()
                 if (parentClassName.contains("recyclerview") ||
                     parentClassName.contains("listview") ||
                     parentClassName.contains("viewpager") ||
@@ -657,7 +622,6 @@ class MindGuardAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Recurse into children
         for (index in 0 until node.childCount) {
             val child = node.getChild(index) ?: continue
             if (hasVideoFeedStructure(child, depth + 1)) return true

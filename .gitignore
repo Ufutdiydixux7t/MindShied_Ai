@@ -13,6 +13,17 @@
 .externalNativeBuild
 .cxx
 local.properties
+local-repo/
+
+# Gradle
+.gradle/
+build/
+**/build/
+
+# Kotlin cache
+.kotlin/
+
+# Logs
 *.log
 replay_pid*
 hs_err_pid*
