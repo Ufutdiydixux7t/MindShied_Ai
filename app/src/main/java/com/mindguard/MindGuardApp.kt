@@ -31,9 +31,18 @@ fun MindGuardApp(
                 blockedAppName = blockedAppName,
                 onReturnHome = {
                     val launchIntent = blockedPackageName?.let { context.packageManager.getLaunchIntentForPackage(it) }
-                    if (launchIntent != null) {
-                        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                        context.startActivity(launchIntent)
+                    val openedAppHome = launchIntent?.let { intent ->
+                        runCatching {
+                            intent.addFlags(
+                                Intent.FLAG_ACTIVITY_NEW_TASK or
+                                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                            )
+                            context.startActivity(intent)
+                            true
+                        }.getOrDefault(false)
+                    } == true
+                    if (openedAppHome) {
                         (context as? Activity)?.finish()
                     } else {
                         showBlockedScreen = false
