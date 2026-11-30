@@ -347,7 +347,9 @@ class MindGuardAccessibilityService : AccessibilityService() {
             packageName,
             event,
             detected,
-            if (detected) "app_specific_surface_evidence" else "no_strong_surface_evidence"
+            if (detected) "app_specific_surface_evidence"
+            else if (remainingDetectionTreeNodes <= 0) "tree_budget_exhausted"
+            else "no_strong_surface_evidence"
         )
         return detected
     }
@@ -370,7 +372,9 @@ class MindGuardAccessibilityService : AccessibilityService() {
         Log.d(
             TAG,
             "surface package=$packageName event=${event.eventType} " +
-                    "screen=${if (detected) "short_video" else "other"} reason=$reason"
+                    "screen=${if (detected) "short_video" else "other"} reason=$reason " +
+                    "reelsEnabled=${ProtectionPreferences.isReelsEnabled(this, packageName)} " +
+                    "treeNodesRemaining=$remainingDetectionTreeNodes"
         )
     }
 
@@ -592,7 +596,11 @@ class MindGuardAccessibilityService : AccessibilityService() {
 
     private fun isLargeReelsView(node: AccessibilityNodeInfo, viewIdPatterns: List<String>): Boolean {
         val viewId = node.viewIdResourceName?.lowercase().orEmpty()
-        return viewIdPatterns.any(viewId::contains) && isLargeViewerNode(node)
+        val className = node.className?.toString()?.lowercase().orEmpty()
+        val hasReelsSemantic = viewIdPatterns.any(viewId::contains) ||
+                viewId.contains("reel") || viewId.contains("clips") ||
+                className.contains("reel") || className.contains("clips")
+        return hasReelsSemantic && isLargeViewerNode(node)
     }
 
     private fun isLargeViewerNode(node: AccessibilityNodeInfo): Boolean {
@@ -813,8 +821,9 @@ class MindGuardAccessibilityService : AccessibilityService() {
                 } == true
                 if (!navigated) {
                     Log.w(TAG, "return_navigation_failed package=${targetPackage ?: "unknown"}")
+                    targetPackage?.let(::showReelsOverlay)
                 }
-                if (targetPackage != null && !isTikTokTarget) {
+                if (targetPackage != null && navigated && !isTikTokTarget) {
                     mainHandler.postDelayed(
                         { recheckProtectedSurfaceAfterNavigation(targetPackage) },
                         BLOCK_SUPPRESSION_MS
@@ -879,11 +888,9 @@ class MindGuardAccessibilityService : AccessibilityService() {
             }
         }
 
-        // As a final app-local fallback, dismiss the current viewer rather than opening
-        // the Android launcher or MindGuard's own dashboard.
-        val returned = performGlobalAction(GLOBAL_ACTION_BACK)
-        Log.i(TAG, "app_home_navigation package=$packageName method=back_fallback success=$returned")
-        return returned
+        // Never substitute Back for the requested in-app Home destination.
+        Log.w(TAG, "app_home_navigation_failed package=$packageName")
+        return false
     }
 
     private fun isTikTokPackage(packageName: String): Boolean =
