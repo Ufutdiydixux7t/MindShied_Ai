@@ -371,12 +371,17 @@ class ProtectionViewModel(application: Application) : AndroidViewModel(applicati
 
     companion object {
         private val reelSupportedPackages = setOf(
-            "com.instagram.android",
+            // YouTube
+            "com.google.android.youtube",
+            // TikTok
             "com.zhiliaoapp.musically",
             "com.ss.android.ugc.trill",
-            "com.google.android.youtube",
-            "com.facebook.katana",
+            "com.zhiliaoapp.musically.go",  // TikTok Lite
+            // Instagram
+            "com.instagram.android",
             "com.instagram.lite",
+            // Facebook
+            "com.facebook.katana",
             "com.facebook.lite"
         )
 

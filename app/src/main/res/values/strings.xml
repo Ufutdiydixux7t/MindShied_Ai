@@ -2,4 +2,11 @@
     <string name="app_name">MindGuard</string>
     <string name="accessibility_service_description">تستخدم MindGuard هذه الخدمة لاكتشاف التطبيقات المحمية وتطبيق حدود الاستخدام التي يحددها المستخدم.</string>
     <string name="device_admin_description">يستخدم MindGuard إدارة الجهاز لمنع حذف التطبيق عند تفعيل الحماية المتقدمة.</string>
+
+    <!-- App display names for protection screen -->
+    <string name="app_name_tiktok">TikTok</string>
+    <string name="app_name_tiktok_lite">TikTok Lite</string>
+    <string name="app_name_instagram">Instagram</string>
+    <string name="app_name_facebook">Facebook</string>
+    <string name="app_name_youtube">YouTube</string>
 </resources>
