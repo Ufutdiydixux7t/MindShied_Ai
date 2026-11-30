@@ -806,11 +806,15 @@ class MindGuardAccessibilityService : AccessibilityService() {
                 activeShortVideoPackage = null
                 overlayTargetPackage = null
                 suppressReelsUntil = SystemClock.elapsedRealtime() + BLOCK_SUPPRESSION_MS
-                val returnedToAppHome = targetPackage?.let(::returnToAppHome) == true
-                if (!returnedToAppHome) {
-                    Log.w(TAG, "app_home_navigation_failed package=${targetPackage ?: "unknown"}")
+                val isTikTokTarget = targetPackage?.let(::isTikTokPackage) == true
+                val navigated = targetPackage?.let { packageName ->
+                    if (isTikTokTarget) exitTikTokToDeviceHome(packageName)
+                    else returnToAppHome(packageName)
+                } == true
+                if (!navigated) {
+                    Log.w(TAG, "return_navigation_failed package=${targetPackage ?: "unknown"}")
                 }
-                if (targetPackage != null) {
+                if (targetPackage != null && !isTikTokTarget) {
                     mainHandler.postDelayed(
                         { recheckProtectedSurfaceAfterNavigation(targetPackage) },
                         BLOCK_SUPPRESSION_MS
@@ -880,6 +884,28 @@ class MindGuardAccessibilityService : AccessibilityService() {
         val returned = performGlobalAction(GLOBAL_ACTION_BACK)
         Log.i(TAG, "app_home_navigation package=$packageName method=back_fallback success=$returned")
         return returned
+    }
+
+    private fun isTikTokPackage(packageName: String): Boolean =
+        packageName == TIKTOK_PACKAGE ||
+                packageName == TIKTOK_PACKAGE_ALT ||
+                packageName == TIKTOK_LITE_PACKAGE
+
+    private fun exitTikTokToDeviceHome(packageName: String): Boolean {
+        if (performGlobalAction(GLOBAL_ACTION_HOME)) {
+            Log.i(TAG, "app_exit package=$packageName method=accessibility_home")
+            return true
+        }
+
+        val homeIntent = Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_HOME)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val started = runCatching {
+            startActivity(homeIntent)
+            true
+        }.getOrDefault(false)
+        Log.i(TAG, "app_exit package=$packageName method=home_intent success=$started")
+        return started
     }
 
     private fun clickAppHomeTab(packageName: String): Boolean {

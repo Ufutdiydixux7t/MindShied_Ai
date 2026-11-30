@@ -30,10 +30,19 @@ fun MindGuardApp(
             BlockedScreen(
                 blockedAppName = blockedAppName,
                 onReturnHome = {
-                    val launchIntent = blockedPackageName?.let { context.packageManager.getLaunchIntentForPackage(it) }
-                    val openedAppHome = launchIntent?.let { intent ->
+                    val isTikTok = blockedPackageName == "com.zhiliaoapp.musically" ||
+                            blockedPackageName == "com.ss.android.ugc.trill" ||
+                            blockedPackageName == "com.zhiliaoapp.musically.go"
+                    val destinationIntent = if (isTikTok) {
+                        Intent(Intent.ACTION_MAIN)
+                            .addCategory(Intent.CATEGORY_HOME)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    } else {
+                        blockedPackageName?.let { context.packageManager.getLaunchIntentForPackage(it) }
+                    }
+                    val openedDestination = destinationIntent?.let { intent ->
                         runCatching {
-                            intent.addFlags(
+                            if (!isTikTok) intent.addFlags(
                                 Intent.FLAG_ACTIVITY_NEW_TASK or
                                         Intent.FLAG_ACTIVITY_CLEAR_TOP or
                                         Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -42,7 +51,7 @@ fun MindGuardApp(
                             true
                         }.getOrDefault(false)
                     } == true
-                    if (openedAppHome) {
+                    if (openedDestination) {
                         (context as? Activity)?.finish()
                     } else {
                         showBlockedScreen = false
