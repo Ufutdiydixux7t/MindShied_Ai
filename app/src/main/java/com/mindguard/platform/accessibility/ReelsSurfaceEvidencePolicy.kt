@@ -12,30 +12,53 @@ internal data class ReelsSurfaceEvidence(
     val hasLikeAction: Boolean = false,
     val hasCommentAction: Boolean = false,
     val hasShareAction: Boolean = false,
-    val hasVerticalActionRail: Boolean = false
+    val hasVerticalActionRail: Boolean = false,
 ) {
     val actionCount: Int
         get() = listOf(hasLikeAction, hasCommentAction, hasShareAction).count { it }
 }
 
-/** Conservative multi-signal rules: a generic feed or an isolated button is not enough. */
+/** Multi-signal rules: a generic feed or an isolated button is not enough, but TikTok main feed IS Reels. */
 internal object ReelsSurfaceEvidencePolicy {
     fun isTikTokSurface(evidence: ReelsSurfaceEvidence, reelsEntryClicked: Boolean): Boolean {
         if (reelsEntryClicked) return true
-        if (evidence.selectedNonReelsTab && !evidence.largeReelsNode && !evidence.largeMediaNode) {
+        // If explicitly on a non-Reels tab (Profile, Inbox, Search) without video content, not Reels
+        if (evidence.selectedNonReelsTab && !evidence.largeReelsNode && !evidence.largeMediaNode && !evidence.largeVerticalScroller) {
             return false
         }
+        // Strong signals: large video player or reels node
         if (evidence.largeReelsNode || evidence.largeMediaNode) return true
-        if (evidence.largeVerticalScroller && evidence.actionCount >= 2) return true
-        return evidence.largeVerticalScroller && evidence.feedLabelVisible && evidence.actionCount >= 1
+        // TikTok main feed ("For You", "Following") IS a Reels feed
+        return evidence.largeVerticalScroller && (evidence.actionCount >= 1 || evidence.reelsLabelVisible || evidence.feedLabelVisible)
     }
 
     fun isInstagramOrFacebookSurface(
         evidence: ReelsSurfaceEvidence,
-        reelsEntryClicked: Boolean
+        reelsEntryClicked: Boolean,
     ): Boolean {
-        if (reelsEntryClicked || evidence.selectedReelsTab || evidence.largeReelsNode) return true
-        if (evidence.largeMediaNode && evidence.actionCount >= 2) return true
-        return evidence.largeVerticalScroller && evidence.hasVerticalActionRail && evidence.actionCount >= 2
+        if (reelsEntryClicked) return true
+
+        // CRITICAL: If explicitly on a non-Reels tab (Home/الرئيسية, Profile, Search, DMs, Marketplace)
+        // and NOT inside a dedicated Reels viewer node, return false immediately.
+        // This prevents blocking the main/home feed.
+        // BUT: If there's a large media node (full-screen video player), it might be a Reels viewer opened from home feed
+        if (evidence.selectedNonReelsTab && !evidence.largeReelsNode && !evidence.largeMediaNode) {
+            return false
+        }
+
+        // Strong Reels signals: explicit selected Reels tab or full-screen Reels viewer node
+        if (evidence.selectedReelsTab || evidence.largeReelsNode) return true
+
+        // Dedicated Reels player structure: full-screen video player with vertical action rail (like/comment/share)
+        // This is the key indicator of the Reels viewer screen
+        if (evidence.largeMediaNode && evidence.hasVerticalActionRail) return true
+
+        // Reels viewer with visible Reels label and vertical action rail
+        if (evidence.largeMediaNode && evidence.reelsLabelVisible && evidence.hasVerticalActionRail) return true
+
+        // Vertical scroller (feed) with Reels label and action rail
+        if (evidence.largeVerticalScroller && evidence.hasVerticalActionRail && evidence.reelsLabelVisible) return true
+
+        return false
     }
 }
