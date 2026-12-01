@@ -15,4 +15,36 @@ class ReelsBlockSuppressionPolicyTest {
     fun freshClickOrScrollIsNeverSuppressed() {
         assertFalse(ReelsBlockSuppressionPolicy.shouldSuppress(100L, 200L, freshUserInteraction = true))
     }
+
+    @Test
+    fun currentBlockedAppEventsAreSuppressedDuringExitTransition() {
+        assertTrue(
+            ReelsBlockSuppressionPolicy.shouldSuppressExitTransition(
+                exitInProgress = true,
+                targetPackage = "com.google.android.youtube",
+                currentPackage = "com.google.android.youtube",
+                explicitReelsEntryClick = false
+            )
+        )
+    }
+
+    @Test
+    fun explicitReentryOrDifferentPackageIsNotSuppressed() {
+        assertFalse(
+            ReelsBlockSuppressionPolicy.shouldSuppressExitTransition(
+                exitInProgress = true,
+                targetPackage = "com.google.android.youtube",
+                currentPackage = "com.google.android.youtube",
+                explicitReelsEntryClick = true
+            )
+        )
+        assertFalse(
+            ReelsBlockSuppressionPolicy.shouldSuppressExitTransition(
+                exitInProgress = true,
+                targetPackage = "com.google.android.youtube",
+                currentPackage = "com.android.launcher",
+                explicitReelsEntryClick = false
+            )
+        )
+    }
 }

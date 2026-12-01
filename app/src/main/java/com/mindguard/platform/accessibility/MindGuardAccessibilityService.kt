@@ -34,6 +34,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
     private var cachedForegroundPackage: String? = null
     private var activeShortVideoPackage: String? = null
     private var overlayTargetPackage: String? = null
+    private var overlayExitTargetPackage: String? = null
     private var appHomeBackAttempted = false
     private var suppressReelsUntil = 0L
     private var isOverlayShowing = false
@@ -45,6 +46,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
     private val usageAccumulator = ReelsUsageAccumulator()
     private var reelsOverlay: View? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val overlayExitGuardReset = Runnable { finishOverlayExitNavigation("timeout") }
     private val usageStatsManager by lazy {
         getSystemService(USAGE_STATS_SERVICE) as UsageStatsManager
     }
@@ -141,6 +143,34 @@ class MindGuardAccessibilityService : AccessibilityService() {
         if (packageName == applicationContext.packageName) {
             if (activeShortVideoPackage != null) endReelsSession()
             return
+        }
+        val exitTargetPackage = overlayExitTargetPackage
+        val explicitReelsEntryClick = exitTargetPackage == packageName &&
+                event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED &&
+                isReelsEntryClick(event, packageName)
+        if (ReelsBlockSuppressionPolicy.shouldSuppressExitTransition(
+                exitInProgress = isOverlayExitInProgress,
+                targetPackage = exitTargetPackage,
+                currentPackage = packageName,
+                explicitReelsEntryClick = explicitReelsEntryClick
+            )
+        ) {
+            Log.d(TAG, "overlay_exit_transition_event_suppressed package=$packageName type=${event.eventType}")
+            return
+        }
+        if (isOverlayExitInProgress && exitTargetPackage != null &&
+            (packageName != exitTargetPackage || explicitReelsEntryClick)
+        ) {
+            if (explicitReelsEntryClick) {
+                finishOverlayExitNavigation("explicit_reels_reentry")
+            } else {
+                val activeRootPackage = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull()
+                if (activeRootPackage != null && activeRootPackage != exitTargetPackage) {
+                    finishOverlayExitNavigation("package_changed")
+                } else {
+                    return
+                }
+            }
         }
         val freshUserInteraction = event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED ||
                 event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
@@ -962,6 +992,10 @@ class MindGuardAccessibilityService : AccessibilityService() {
     }
 
     private fun showReelsOverlay(packageName: String) {
+        if (isOverlayExitInProgress && packageName == overlayExitTargetPackage) {
+            Log.d(TAG, "blocking_overlay_suppressed_during_navigation package=$packageName")
+            return
+        }
         // Check suppression - don't show overlay if recently suppressed
         val now = SystemClock.elapsedRealtime()
         if (now < suppressReelsUntil) {
@@ -1087,7 +1121,6 @@ class MindGuardAccessibilityService : AccessibilityService() {
         if (added.isSuccess) {
             reelsOverlay = root
             isOverlayShowing = true
-            isOverlayExitInProgress = false
             root.requestFocus()
             Log.i(TAG, "blocking_overlay_shown package=$packageName reason=usage_limit_exceeded")
         } else {
@@ -1144,11 +1177,15 @@ class MindGuardAccessibilityService : AccessibilityService() {
     private fun handleOverlayExit(trigger: String) {
         if (isOverlayExitInProgress) {
             Log.d(TAG, "overlay_exit_ignored_in_progress trigger=$trigger")
+            if (isOverlayShowing) removeReelsOverlay()
             return
         }
-        isOverlayExitInProgress = true
-        appHomeBackAttempted = false
         val targetPackage = overlayTargetPackage ?: activeShortVideoPackage ?: trackedPackage
+        mainHandler.removeCallbacks(overlayExitGuardReset)
+        isOverlayExitInProgress = true
+        overlayExitTargetPackage = targetPackage
+        appHomeBackAttempted = false
+        suppressReelsUntil = SystemClock.elapsedRealtime() + BLOCK_SUPPRESSION_MS
         Log.i(TAG, "overlay_exit_requested trigger=$trigger targetPackage=${targetPackage ?: "unknown"}")
 
         try {
@@ -1158,7 +1195,6 @@ class MindGuardAccessibilityService : AccessibilityService() {
                 .onFailure { Log.e(TAG, "overlay_exit_session_flush_failed", it) }
             activeShortVideoPackage = null
             overlayTargetPackage = null
-            suppressReelsUntil = SystemClock.elapsedRealtime() + BLOCK_SUPPRESSION_MS
 
             when (OverlayExitPolicy.destinationFor(targetPackage)) {
                 OverlayExitDestination.DEVICE_HOME -> {
@@ -1186,9 +1222,14 @@ class MindGuardAccessibilityService : AccessibilityService() {
             activeShortVideoPackage = null
             overlayTargetPackage = null
             resetTrackedReelsSession()
-            exitToDeviceHomeScreen()
+            if (targetPackage == YOUTUBE_PACKAGE) {
+                targetPackage?.let(::launchAppHomeActivity)
+            } else {
+                exitToDeviceHomeScreen()
+            }
         } finally {
-            mainHandler.postDelayed({ isOverlayExitInProgress = false }, OVERLAY_EXIT_GUARD_MS)
+            mainHandler.removeCallbacks(overlayExitGuardReset)
+            mainHandler.postDelayed(overlayExitGuardReset, OVERLAY_EXIT_GUARD_MS)
         }
     }
 
@@ -1200,46 +1241,47 @@ class MindGuardAccessibilityService : AccessibilityService() {
                 return@postDelayed
             }
 
-            // Back from a full-screen player (notably YouTube Shorts) usually returns to the
-            // app's own previous screen; prefer it to relaunching the same activity/task.
-            val backed = runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }
-                .getOrElse { error ->
-                    Log.w(TAG, "app_home_global_back_failed package=$packageName", error)
-                    false
-                }
-            if (backed) {
-                appHomeBackAttempted = true
-                Log.i(TAG, "app_home_navigation package=$packageName method=single_global_back")
-                return@postDelayed
-            }
-
-            val launchIntent = runCatching {
-                packageManager.getLaunchIntentForPackage(packageName)
-            }.getOrNull()
-            val launched = launchIntent?.let { intent ->
-                runCatching {
-                    intent.addFlags(
-                        Intent.FLAG_ACTIVITY_NEW_TASK or
-                                Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                                Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                                Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
-                    )
-                    startActivity(intent)
-                    true
-                }.getOrElse { error ->
-                    Log.w(TAG, "app_home_navigation_launch_failed package=$packageName", error)
-                    false
-                }
-            } ?: false
-            if (launched) {
+            if (launchAppHomeActivity(packageName)) {
                 Log.i(TAG, "app_home_navigation package=$packageName method=launch_activity")
                 return@postDelayed
             }
 
-            Log.w(TAG, "app_home_navigation_failed_fallback_to_device_home package=$packageName")
-            exitToDeviceHomeScreen()
+            performSingleAppHomeBack(packageName)
         }, OVERLAY_REMOVAL_SETTLE_MS)
         return true
+    }
+
+    private fun launchAppHomeActivity(packageName: String): Boolean {
+        val launchIntent = runCatching { packageManager.getLaunchIntentForPackage(packageName) }
+            .onFailure { Log.w(TAG, "app_home_navigation_intent_lookup_failed package=$packageName", it) }
+            .getOrNull() ?: return false
+        return runCatching {
+            launchIntent.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+            )
+            startActivity(launchIntent)
+            true
+        }.getOrElse { error ->
+            Log.w(TAG, "app_home_navigation_launch_failed package=$packageName", error)
+            false
+        }
+    }
+
+    private fun performSingleAppHomeBack(packageName: String): Boolean {
+        if (appHomeBackAttempted) return false
+        val backed = runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }
+            .getOrElse { error ->
+                Log.w(TAG, "app_home_global_back_failed package=$packageName", error)
+                false
+            }
+        if (backed) {
+            appHomeBackAttempted = true
+            Log.i(TAG, "app_home_navigation package=$packageName method=single_global_back")
+        }
+        return backed
     }
 
     private fun clickAppHomeTab(packageName: String): Boolean {
@@ -1296,8 +1338,17 @@ class MindGuardAccessibilityService : AccessibilityService() {
                     HOME_NAVIGATION_RECHECK_MS
                 )
             } else {
-                Log.w(TAG, "app_home_navigation_root_unavailable_fallback_to_device_home package=$packageName")
-                exitToDeviceHomeScreen()
+                Log.w(TAG, "app_home_navigation_root_unavailable_fallback package=$packageName")
+                if (packageName == YOUTUBE_PACKAGE) {
+                    if (!launchAppHomeActivity(packageName)) {
+                        Log.e(TAG, "youtube_app_home_unavailable_overlay_remains_dismissed")
+                        finishOverlayExitNavigation("youtube_root_unavailable")
+                    }
+                } else {
+                    endReelsSession()
+                    exitToDeviceHomeScreen()
+                    finishOverlayExitNavigation("root_unavailable_fallback")
+                }
             }
             return
         }
@@ -1311,8 +1362,15 @@ class MindGuardAccessibilityService : AccessibilityService() {
                 )
             } else {
                 Log.e(TAG, "app_home_navigation_root_package_mismatch_fallback target=$packageName actual=$rootPackage")
-                endReelsSession()
-                exitToDeviceHomeScreen()
+                if (packageName == YOUTUBE_PACKAGE) {
+                    if (!launchAppHomeActivity(packageName)) {
+                        finishOverlayExitNavigation("youtube_root_package_mismatch")
+                    }
+                } else {
+                    endReelsSession()
+                    exitToDeviceHomeScreen()
+                    finishOverlayExitNavigation("root_package_mismatch_fallback")
+                }
             }
             return
         }
@@ -1323,21 +1381,19 @@ class MindGuardAccessibilityService : AccessibilityService() {
             val homeTabSelected = containsAnySelectedLabel(root, APP_HOME_TAB_LABELS, depth = 0)
             if (!stillOnReels && homeTabSelected) {
                 Log.i(TAG, "app_home_navigation_verified package=$packageName selectedHome=true")
+                finishOverlayExitNavigation("home_verified")
+                return
+            }
+            if (!stillOnReels) {
+                Log.i(TAG, "app_home_navigation_verified_surface_left package=$packageName selectedHome=$homeTabSelected")
+                finishOverlayExitNavigation("protected_surface_left")
                 return
             }
 
             if (retriesRemaining > 0) {
-                val retried = if (packageName == YOUTUBE_PACKAGE && stillOnReels && !appHomeBackAttempted) {
-                    val backSent = runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }
-                        .getOrElse { error ->
-                            Log.w(TAG, "youtube_shorts_single_back_retry_failed", error)
-                            false
-                        }
-                    appHomeBackAttempted = backSent
-                    backSent
-                } else {
-                    clickAppHomeTab(packageName)
-                }
+                val retried = clickAppHomeTab(packageName) ||
+                        launchAppHomeActivity(packageName) ||
+                        performSingleAppHomeBack(packageName)
                 Log.w(
                     TAG,
                     "app_home_navigation_unconfirmed package=$packageName stillOnReels=$stillOnReels " +
@@ -1353,36 +1409,44 @@ class MindGuardAccessibilityService : AccessibilityService() {
                 }
             }
 
-            if (!stillOnReels) {
-                Log.w(TAG, "app_home_navigation_left_shorts_but_home_selection_unavailable package=$packageName")
-                return
-            }
-
-            Log.e(
-                TAG,
-                "app_home_navigation_not_confirmed_fallback_to_device_home " +
-                        "package=$packageName stillOnReels=$stillOnReels selectedHome=$homeTabSelected"
-            )
             endReelsSession()
-            if (!exitToDeviceHomeScreen()) {
-                Log.e(TAG, "overlay_exit_failed_after_unconfirmed_app_home package=$packageName")
+            if (packageName == YOUTUBE_PACKAGE) {
+                Log.e(TAG, "youtube_app_home_navigation_unconfirmed_no_launcher_fallback")
+                if (!launchAppHomeActivity(packageName)) {
+                    finishOverlayExitNavigation("youtube_navigation_unconfirmed")
+                }
+            } else {
+                Log.e(TAG, "app_home_navigation_unconfirmed_fallback_to_device_home package=$packageName")
+                if (!exitToDeviceHomeScreen()) {
+                    Log.e(TAG, "overlay_exit_failed_after_unconfirmed_app_home package=$packageName")
+                }
+                finishOverlayExitNavigation("app_home_navigation_fallback")
             }
         } catch (error: RuntimeException) {
             Log.w(TAG, "post_navigation_recheck_failed package=$packageName", error)
             endReelsSession()
-            if (!exitToDeviceHomeScreen()) {
-                Log.e(TAG, "device_home_fallback_failed_after_navigation_error package=$packageName")
+            if (packageName == YOUTUBE_PACKAGE) {
+                val launched = launchAppHomeActivity(packageName)
+                if (!launched) {
+                    Log.e(TAG, "youtube_home_fallback_failed_after_navigation_error")
+                    finishOverlayExitNavigation("navigation_recheck_error")
+                }
+            } else {
+                if (!exitToDeviceHomeScreen()) {
+                    Log.e(TAG, "device_home_fallback_failed_after_navigation_error package=$packageName")
+                }
+                finishOverlayExitNavigation("navigation_recheck_error")
             }
         } finally {
             probeEvent.recycle()
         }
     }
 
-    private fun removeReelsOverlay() {
+    private fun removeReelsOverlay(): Boolean {
         val overlay = reelsOverlay
         if (overlay == null) {
             isOverlayShowing = false
-            return
+            return true
         }
         val windowManager = getSystemService(WINDOW_SERVICE) as? WindowManager
         val removed = if (windowManager == null) {
@@ -1394,9 +1458,22 @@ class MindGuardAccessibilityService : AccessibilityService() {
         if (removed.isSuccess || !runCatching { overlay.isAttachedToWindow }.getOrDefault(true)) {
             reelsOverlay = null
             isOverlayShowing = false
+            return true
         } else {
             Log.w(TAG, "blocking_overlay_remove_failed package=${overlayTargetPackage ?: "unknown"}", removed.exceptionOrNull())
+            return false
         }
+    }
+
+    private fun finishOverlayExitNavigation(reason: String) {
+        if (!isOverlayExitInProgress && overlayExitTargetPackage == null) return
+        val packageName = overlayExitTargetPackage
+        mainHandler.removeCallbacks(overlayExitGuardReset)
+        isOverlayExitInProgress = false
+        overlayExitTargetPackage = null
+        suppressReelsUntil = 0L
+        appHomeBackAttempted = false
+        Log.i(TAG, "overlay_exit_transition_finished reason=$reason package=$packageName")
     }
 
     override fun onInterrupt() {
@@ -1406,6 +1483,8 @@ class MindGuardAccessibilityService : AccessibilityService() {
         resetTrackedReelsSession()
         activeShortVideoPackage = null
         overlayTargetPackage = null
+        overlayExitTargetPackage = null
+        suppressReelsUntil = 0L
         isOverlayShowing = false
         isOverlayExitInProgress = false
     }
@@ -1417,6 +1496,8 @@ class MindGuardAccessibilityService : AccessibilityService() {
         resetTrackedReelsSession()
         activeShortVideoPackage = null
         overlayTargetPackage = null
+        overlayExitTargetPackage = null
+        suppressReelsUntil = 0L
         isOverlayShowing = false
         isOverlayExitInProgress = false
         super.onDestroy()
@@ -1542,9 +1623,9 @@ class MindGuardAccessibilityService : AccessibilityService() {
         private const val USAGE_STATS_LOOKBACK_MS = 60 * 60 * 1000L
         private const val FOREGROUND_UNKNOWN_GRACE_MS = 3_000L
         private const val FROZEN_HOME_ACTION_COOLDOWN_MS = 300L
-        private const val BLOCK_SUPPRESSION_MS = 350L
+        private const val BLOCK_SUPPRESSION_MS = 3_500L
         private const val OVERLAY_EXIT_GUARD_MS = 3_500L
-        private const val HOME_NAVIGATION_RECHECK_MS = 350L
+        private const val HOME_NAVIGATION_RECHECK_MS = 450L
         private const val OVERLAY_REMOVAL_SETTLE_MS = 40L
         private const val DETECTION_LOG_INTERVAL_MS = 1_000L
         private const val IMPORTANT_DETECTION_LOG_INTERVAL_MS = 350L
