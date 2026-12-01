@@ -15,6 +15,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -35,6 +36,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
     private var overlayTargetPackage: String? = null
     private var suppressReelsUntil = 0L
     private var isOverlayShowing = false
+    private var isOverlayExitInProgress = false
     private val lastDetectionLogAt = mutableMapOf<String, Long>()
     private var lastContentChangeSignature = ""
     private var lastContentChangeAt = 0L
@@ -80,9 +82,20 @@ class MindGuardAccessibilityService : AccessibilityService() {
             feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
             flags = AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
                     AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
-                    AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+                    AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS or
+                    AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
             notificationTimeout = ACCESSIBILITY_NOTIFICATION_TIMEOUT_MS
         })
+    }
+
+    /** The overlay is owned by this service, so handle physical Back here rather than in Compose. */
+    override fun onKeyEvent(event: KeyEvent): Boolean {
+        if (!isOverlayShowing || event.keyCode != KeyEvent.KEYCODE_BACK) return false
+        if (event.action == KeyEvent.ACTION_UP && event.repeatCount == 0) {
+            mainHandler.post { handleOverlayExit("hardware_back") }
+        }
+        // Consume both key-down and key-up while the blocking window is visible.
+        return true
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -162,44 +175,11 @@ class MindGuardAccessibilityService : AccessibilityService() {
      */
     private fun isReelsEntryClick(event: AccessibilityEvent, packageName: String): Boolean {
         val source = event.source
-        val text = "${event.text.joinToString(" ")} ${event.contentDescription ?: ""} ${source?.text ?: ""} ${source?.contentDescription ?: ""}".lowercase()
+        val text = listOf(source?.contentDescription, source?.text, event.contentDescription)
+            .firstOrNull { !it.isNullOrBlank() }
+            ?.toString()?.trim()?.lowercase().orEmpty()
         val viewId = (source?.viewIdResourceName ?: "").lowercase()
-
-        return when (packageName) {
-            TIKTOK_PACKAGE, TIKTOK_PACKAGE_ALT, TIKTOK_LITE_PACKAGE -> {
-                // TikTok: main feed IS reels. "Entry" means clicking Reels tab/icon
-                // from non-feed screens (Profile, Inbox, Search, Settings).
-                // Do NOT block video clicks from the main feed itself.
-                TIKTOK_REELS_LABELS.any(text::contains) ||
-                TIKTOK_REELS_LABELS.any(viewId::contains)
-            }
-            INSTAGRAM_PACKAGE, INSTAGRAM_LITE_PACKAGE -> {
-                // Instagram: Reels tab icon, "Reels" label, clips tab
-                INSTAGRAM_REELS_LABELS.any(text::contains) ||
-                INSTAGRAM_REELS_LABELS.any(viewId::contains) ||
-                viewId.contains("reels_tab") ||
-                viewId.contains("clips_tab")
-            }
-            FACEBOOK_PACKAGE, FACEBOOK_LITE_PACKAGE -> {
-                // Facebook: Reels tab, "Reels" button, video tab
-                FACEBOOK_REELS_LABELS.any(text::contains) ||
-                FACEBOOK_REELS_LABELS.any(viewId::contains) ||
-                viewId.contains("reels_tab") ||
-                viewId.contains("video_tab")
-            }
-            YOUTUBE_PACKAGE -> {
-                // YouTube: Shorts shelf, Shorts tab, "Shorts" button
-                YOUTUBE_SHORTS_VIEW_IDS.any(viewId::contains) ||
-                text.contains("shorts") ||
-                text.contains("الشورتس") ||
-                viewId.contains("shorts_tab")
-            }
-            else -> {
-                // Generic: any short video keyword in clicked element
-                listOf("reels", "shorts", "ريلز", "الريلز", "short_video", "reel", "clips")
-                    .any { text.contains(it) || viewId.contains(it) }
-            }
-        }
+        return ReelsEntryClickPolicy.isEntryClick(packageName, text, viewId)
     }
 
     private fun hasExceededReelsLimit(packageName: String): Boolean {
@@ -303,20 +283,20 @@ class MindGuardAccessibilityService : AccessibilityService() {
     private fun isShortVideoSurface(event: AccessibilityEvent, packageName: String): Boolean {
         remainingDetectionTreeNodes = MAX_DETECTION_TREE_NODES
         val source = event.source
-        val clickedText = if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
-            buildString {
-                append(event.text.joinToString(" "))
-                append(' ')
-                append(event.contentDescription ?: "")
-                append(' ')
-                append(source?.contentDescription ?: "")
-                append(' ')
-                append(source?.text ?: "")
-            }.lowercase()
+        val clickedControlText = if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+            listOf(source?.contentDescription, source?.text, event.contentDescription)
+                .firstOrNull { !it.isNullOrBlank() }
+                ?.toString()?.trim()?.lowercase().orEmpty()
         } else ""
+        val clickedControlViewId = if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+            source?.viewIdResourceName?.lowercase().orEmpty()
+        } else ""
+        val clickedText = "$clickedControlText $clickedControlViewId".trim()
 
         // Leaving the Reels surface: the user tapped Inbox / Profile / Search, etc.
-        if (clickedText.isNotEmpty() && isNonReelsTabLabel(clickedText, packageName)) {
+        if ((clickedControlText.isNotEmpty() && isNonReelsTabLabel(clickedControlText, packageName)) ||
+            (clickedControlViewId.isNotEmpty() && isNonReelsTabLabel(clickedControlViewId, packageName))
+        ) {
             if (activeShortVideoPackage == packageName) {
                 endReelsSession()
             }
@@ -324,14 +304,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
             return false
         }
 
-        // Ignore brief accessibility-tree gaps, but never let an explicit Home/Profile
-        // tab click inherit the previous Reels state.
         val now = SystemClock.elapsedRealtime()
-        if (activeShortVideoPackage == packageName && now - lastReelsConfirmedAt < DETECTION_GRACE_MS) {
-            logSurfaceDecision(packageName, event, detected = true, reason = "recent_surface_confirmation")
-            return true
-        }
-
         val root = runCatching { rootInActiveWindow }.getOrNull()
             ?.takeIf { it.packageName?.toString() == packageName } ?: run {
                 var p: AccessibilityNodeInfo? = source
@@ -341,15 +314,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
                 p?.takeIf { it.packageName?.toString() == packageName } ?: source
             }
         val reelsEntryClicked = event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED &&
-                when (packageName) {
-                    TIKTOK_PACKAGE, TIKTOK_PACKAGE_ALT, TIKTOK_LITE_PACKAGE ->
-                        TIKTOK_REELS_LABELS.any(clickedText::contains)
-                    INSTAGRAM_PACKAGE, INSTAGRAM_LITE_PACKAGE ->
-                        INSTAGRAM_REELS_LABELS.any(clickedText::contains)
-                    FACEBOOK_PACKAGE, FACEBOOK_LITE_PACKAGE ->
-                        FACEBOOK_REELS_LABELS.any(clickedText::contains)
-                    else -> false
-                }
+                isReelsEntryClick(event, packageName)
         val evidence = if (root != null && packageName in SHORT_VIDEO_EVIDENCE_PACKAGES) {
             collectReelsSurfaceEvidence(root, packageName)
         } else ReelsSurfaceEvidence()
@@ -360,18 +325,10 @@ class MindGuardAccessibilityService : AccessibilityService() {
                 ReelsSurfaceEvidencePolicy.isTikTokSurface(evidence, reelsEntryClicked) ||
                 isTikTokReelsSurface(event, source, root, clickedText)
             }
-            INSTAGRAM_PACKAGE, INSTAGRAM_LITE_PACKAGE -> {
-                // Use only the new multi-signal policy for Instagram.
-                // The old fallback (isInstagramReelsSurface) was too permissive
-                // and could trigger on the main Home feed.
-                ReelsSurfaceEvidencePolicy.isInstagramOrFacebookSurface(evidence, reelsEntryClicked)
-            }
-            FACEBOOK_PACKAGE, FACEBOOK_LITE_PACKAGE -> {
-                // Use only the new multi-signal policy for Facebook.
-                // The old fallback (isFacebookReelsSurface) was too permissive
-                // and could trigger on the main Home feed.
-                ReelsSurfaceEvidencePolicy.isInstagramOrFacebookSurface(evidence, reelsEntryClicked)
-            }
+            INSTAGRAM_PACKAGE, INSTAGRAM_LITE_PACKAGE ->
+                ReelsSurfaceEvidencePolicy.isInstagramSurface(evidence, reelsEntryClicked)
+            FACEBOOK_PACKAGE, FACEBOOK_LITE_PACKAGE ->
+                ReelsSurfaceEvidencePolicy.isFacebookSurface(evidence, reelsEntryClicked)
             else -> isGenericShortVideoSurface(event, source, packageName)
         }
 
@@ -379,7 +336,17 @@ class MindGuardAccessibilityService : AccessibilityService() {
             activeShortVideoPackage = packageName
             lastReelsConfirmedAt = now
         } else if (activeShortVideoPackage == packageName) {
-            if (now - lastReelsConfirmedAt <= DETECTION_GRACE_MS) return true
+            if (ReelsSurfaceSessionPolicy.shouldKeepAfterMiss(
+                    activeSurfaceMatchesPackage = true,
+                    nowMillis = now,
+                    lastConfirmedAtMillis = lastReelsConfirmedAt,
+                    gracePeriodMillis = DETECTION_GRACE_MS,
+                    confirmedNonReelsSurface = evidence.selectedNonReelsTab
+                )
+            ) {
+                logSurfaceDecision(packageName, event, detected = true, reason = "temporary_evidence_gap")
+                return true
+            }
             endReelsSession()
         }
         logSurfaceDecision(
@@ -469,17 +436,21 @@ class MindGuardAccessibilityService : AccessibilityService() {
         val mediaTokens = listOf("video", "player", "surface", "texture", "media", "aweme", "exoplayer", "videoview", "videoplayer", "clips", "reel")
         val reelTokens = listOf("reel", "reels", "clips", "ريلز", "الريلز", "shorts", "fb_shorts")
 
-        // Use more permissive size thresholds for Instagram/Facebook
+        // Scrollers may be partial-height, but a generic feed video is not a full-screen player.
         val isInstaOrFb = packageName in setOf(INSTAGRAM_PACKAGE, INSTAGRAM_LITE_PACKAGE, FACEBOOK_PACKAGE, FACEBOOK_LITE_PACKAGE)
-        val minHeightFraction = if (isInstaOrFb) 0.25f else MIN_VIEWER_HEIGHT_FRACTION
-        val minWidthFraction = if (isInstaOrFb) 0.15f else MIN_VIEWER_WIDTH_FRACTION
+        val reelsViewerMarkers = listOf(
+            "player", "viewer", "fragment", "pager", "root", "surface", "video",
+            "scroll", "recycler", "content", "container", "feed"
+        )
 
         fun visit(node: AccessibilityNodeInfo, depth: Int) {
             if (!consumeDetectionTreeNode(depth, 28)) return
+            if (!node.isVisibleToUser) return
             val text = "${node.text ?: ""} ${node.contentDescription ?: ""}".lowercase()
             val viewId = node.viewIdResourceName?.lowercase().orEmpty()
             val className = node.className?.toString()?.lowercase().orEmpty()
             val semanticText = "$text $viewId $className"
+            val semanticIdentifier = "$viewId $className"
             val selected = node.isSelected || node.isChecked
             val hasReelsLabel = reelsLabels.any(semanticText::contains)
             if (hasReelsLabel) reelsLabelVisible = true
@@ -492,10 +463,20 @@ class MindGuardAccessibilityService : AccessibilityService() {
 
             val bounds = Rect()
             node.getBoundsInScreen(bounds)
-            val isLarge = bounds.height() >= screenHeight * minHeightFraction &&
-                    bounds.width() >= screenWidth * minWidthFraction
-            if (isLarge && reelTokens.any(semanticText::contains)) largeReelsNode = true
-            if (isLarge && mediaTokens.any(semanticText::contains)) largeMediaNode = true
+            val isViewerSized = bounds.height() >= screenHeight * MIN_VIEWER_HEIGHT_FRACTION &&
+                    bounds.width() >= screenWidth * MIN_VIEWER_WIDTH_FRACTION
+            if (isInstaOrFb) {
+                val hasDedicatedReelsIdentifier = !semanticIdentifier.contains("tab") &&
+                        reelTokens.any(semanticIdentifier::contains) &&
+                        reelsViewerMarkers.any(semanticIdentifier::contains)
+                if (hasDedicatedReelsIdentifier && isViewerSized) largeReelsNode = true
+                val isFullScreenMedia = bounds.height() >= screenHeight * FULL_SCREEN_MEDIA_HEIGHT_FRACTION &&
+                        bounds.width() >= screenWidth * FULL_SCREEN_MEDIA_WIDTH_FRACTION
+                if (isFullScreenMedia && mediaTokens.any(semanticIdentifier::contains)) largeMediaNode = true
+            } else {
+                if (isViewerSized && reelTokens.any(semanticText::contains)) largeReelsNode = true
+                if (isViewerSized && mediaTokens.any(semanticText::contains)) largeMediaNode = true
+            }
 
             // For Instagram/Facebook, also detect vertical scroller on RecyclerView/ViewPager
             // even if not the full screen size (the feed container)
@@ -505,7 +486,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
                 val isSignificantScroll = if (isInstaOrFb) {
                     boundsHeight >= screenHeight * 0.2f && boundsWidth >= screenWidth * 0.3f
                 } else {
-                    isLarge
+                    isViewerSized
                 }
                 if (isSignificantScroll) largeVerticalScroller = true
             }
@@ -565,7 +546,14 @@ class MindGuardAccessibilityService : AccessibilityService() {
             YOUTUBE_PACKAGE -> listOf("home", "الرئيسية", "الصفحة الرئيسية", "search", "البحث")
             else -> emptyList()
         }
-        return labels.any { label -> text.split(' ').any { it == label } || text.contains(label) }
+        val normalized = text.trim().lowercase()
+        return labels.any { label ->
+            val viewIdLabel = label.replace(' ', '_')
+            normalized == label || normalized == "$label tab" || normalized == "$label button" ||
+                    normalized.endsWith("_${viewIdLabel}_tab") ||
+                    normalized.endsWith("_${viewIdLabel}_button") ||
+                    normalized.endsWith("_$viewIdLabel")
+        }
     }
 
     private fun consumeDetectionTreeNode(depth: Int, maxDepth: Int): Boolean {
@@ -946,59 +934,15 @@ class MindGuardAccessibilityService : AccessibilityService() {
             isOverlayShowing = false
             Log.w(TAG, "blocking_overlay_stale_reference_cleared package=$packageName")
         }
+        if (reelsOverlay == null && isOverlayShowing) {
+            isOverlayShowing = false
+            Log.w(TAG, "blocking_overlay_state_resynchronized package=$packageName")
+        }
 
         // Also check if overlay is already showing
         if (isOverlayShowing) {
             Log.d(TAG, "blocking_overlay_already_showing package=$packageName")
             return
-        }
-
-        fun handleReturnToHome() {
-            val targetPackage = overlayTargetPackage ?: activeShortVideoPackage ?: trackedPackage
-            Log.i(TAG, "overlay_return_home_clicked targetPackage=${targetPackage ?: "unknown"}")
-            removeReelsOverlay()
-            mainHandler.removeCallbacks(reelsMonitor)
-            if (targetPackage != null &&
-                (trackedPackage == targetPackage || activeShortVideoPackage == targetPackage)
-            ) {
-                endReelsSession()
-            } else {
-                flushTrackedReelsSeconds()
-                resetTrackedReelsSession()
-            }
-            activeShortVideoPackage = null
-            overlayTargetPackage = null
-            // Set suppression to prevent re-showing overlay immediately after navigation
-            suppressReelsUntil = SystemClock.elapsedRealtime() + BLOCK_SUPPRESSION_MS
-
-            // Try to click the app's Home tab first (most reliable - goes to app's main feed)
-            val clickedHomeTab = targetPackage != null && clickAppHomeTab(targetPackage)
-            if (clickedHomeTab) {
-                Log.i(TAG, "overlay_return_home_clicked_home_tab_success targetPackage=$targetPackage")
-                // Re-check after navigation to verify we left the Reels surface
-                if (targetPackage != null) {
-                    mainHandler.postDelayed({
-                        recheckProtectedSurfaceAfterNavigation(targetPackage, 1)
-                    }, HOME_NAVIGATION_RECHECK_MS)
-                }
-                return
-            }
-
-            // Fallback: Use accessibility actions to exit to device home
-            // Step 1: Try GLOBAL_ACTION_BACK to close Reels viewer/fragment
-            val backResult1 = performGlobalAction(GLOBAL_ACTION_BACK)
-            Log.d(TAG, "overlay_back_result_1=$backResult1")
-
-            // Step 2: Second BACK after delay
-            mainHandler.postDelayed({
-                val backResult2 = performGlobalAction(GLOBAL_ACTION_BACK)
-                Log.d(TAG, "overlay_back_result_2=$backResult2")
-
-                // Step 3: Finally go to device home screen
-                mainHandler.postDelayed({
-                    exitToDeviceHomeScreen()
-                }, 100L)
-            }, 150L)
         }
 
         val windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -1057,7 +1001,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
             elevation = 6 * resources.displayMetrics.density
             isClickable = true
             isFocusable = true
-            setOnClickListener { handleReturnToHome() }
+            setOnClickListener { handleOverlayExit("overlay_button") }
         }
 
         content.addView(title, LinearLayout.LayoutParams(-1, -2).apply {
@@ -1085,6 +1029,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
         if (added.isSuccess) {
             reelsOverlay = root
             isOverlayShowing = true
+            isOverlayExitInProgress = false
             Log.i(TAG, "blocking_overlay_shown package=$packageName reason=usage_limit_exceeded")
         } else {
             overlayTargetPackage = null
@@ -1098,14 +1043,12 @@ class MindGuardAccessibilityService : AccessibilityService() {
      * Works from overlay context where performGlobalAction may not work.
      */
     private fun exitToDeviceHomeScreen(): Boolean {
-        // Strategy 1: Accessibility GLOBAL_ACTION_HOME (most reliable from accessibility service)
         val homeActionResult = performGlobalAction(GLOBAL_ACTION_HOME)
         if (homeActionResult) {
             Log.i(TAG, "device_home_exit GLOBAL_ACTION_HOME succeeded")
             return true
         }
 
-        // Strategy 2: Launch Home Intent directly
         val homeIntent = Intent(Intent.ACTION_MAIN).apply {
             addCategory(Intent.CATEGORY_HOME)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -1123,12 +1066,71 @@ class MindGuardAccessibilityService : AccessibilityService() {
             Log.i(TAG, "device_home_exit intent succeeded")
             return true
         }
+        Log.e(TAG, "device_home_exit_failed")
+        return false
+    }
 
-        // Strategy 3: Accessibility GLOBAL_ACTION_BACK fallback
-        performGlobalAction(GLOBAL_ACTION_BACK)
-        Log.i(TAG, "device_home_exit used GLOBAL_ACTION_BACK fallback")
+    private fun handleOverlayExit(trigger: String) {
+        if (isOverlayExitInProgress) {
+            Log.d(TAG, "overlay_exit_ignored_in_progress trigger=$trigger")
+            return
+        }
+        isOverlayExitInProgress = true
+        val targetPackage = overlayTargetPackage ?: activeShortVideoPackage ?: trackedPackage
+        Log.i(TAG, "overlay_exit_requested trigger=$trigger targetPackage=${targetPackage ?: "unknown"}")
 
-        return true
+        removeReelsOverlay()
+        mainHandler.removeCallbacks(reelsMonitor)
+        endReelsSession()
+        activeShortVideoPackage = null
+        overlayTargetPackage = null
+        suppressReelsUntil = SystemClock.elapsedRealtime() + BLOCK_SUPPRESSION_MS
+
+        when (OverlayExitPolicy.destinationFor(targetPackage)) {
+            OverlayExitDestination.DEVICE_HOME -> {
+                val exited = exitToDeviceHomeScreen()
+                if (!exited) Log.e(TAG, "overlay_exit_destination_failed route=device_home")
+            }
+            OverlayExitDestination.APP_HOME -> {
+                val navigated = targetPackage?.let(::returnToAppHome) == true
+                if (navigated && targetPackage != null) {
+                    mainHandler.postDelayed(
+                        { recheckProtectedSurfaceAfterNavigation(targetPackage, retriesRemaining = 1) },
+                        HOME_NAVIGATION_RECHECK_MS
+                    )
+                } else {
+                    Log.w(TAG, "app_home_navigation_failed_fallback_to_device_home package=$targetPackage")
+                    if (!exitToDeviceHomeScreen()) {
+                        Log.e(TAG, "overlay_exit_destination_failed route=app_and_device_home")
+                    }
+                }
+            }
+        }
+        mainHandler.postDelayed({ isOverlayExitInProgress = false }, BLOCK_SUPPRESSION_MS)
+    }
+
+    private fun returnToAppHome(packageName: String): Boolean {
+        if (clickAppHomeTab(packageName)) {
+            Log.i(TAG, "app_home_navigation package=$packageName method=accessibility_tab")
+            return true
+        }
+        val launchIntent = runCatching {
+            packageManager.getLaunchIntentForPackage(packageName)
+        }.getOrNull() ?: return false
+        return runCatching {
+            launchIntent.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+            )
+            startActivity(launchIntent)
+            Log.i(TAG, "app_home_navigation package=$packageName method=launch_activity")
+            true
+        }.getOrElse { error ->
+            Log.w(TAG, "app_home_navigation_launch_failed package=$packageName", error)
+            false
+        }
     }
 
     private fun clickAppHomeTab(packageName: String): Boolean {
@@ -1218,9 +1220,18 @@ class MindGuardAccessibilityService : AccessibilityService() {
     }
 
     private fun removeReelsOverlay() {
-        val overlay = reelsOverlay ?: return
-        val windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        val removed = runCatching { windowManager.removeViewImmediate(overlay) }
+        val overlay = reelsOverlay
+        if (overlay == null) {
+            isOverlayShowing = false
+            return
+        }
+        val windowManager = getSystemService(WINDOW_SERVICE) as? WindowManager
+        val removed = if (windowManager == null) {
+            Result.failure(IllegalStateException("WindowManager unavailable"))
+        } else {
+            runCatching { windowManager.removeViewImmediate(overlay) }
+                .recoverCatching { windowManager.removeView(overlay) }
+        }
         if (removed.isSuccess || !runCatching { overlay.isAttachedToWindow }.getOrDefault(true)) {
             reelsOverlay = null
             isOverlayShowing = false
@@ -1236,6 +1247,8 @@ class MindGuardAccessibilityService : AccessibilityService() {
         resetTrackedReelsSession()
         activeShortVideoPackage = null
         overlayTargetPackage = null
+        isOverlayShowing = false
+        isOverlayExitInProgress = false
     }
 
     override fun onDestroy() {
@@ -1245,6 +1258,8 @@ class MindGuardAccessibilityService : AccessibilityService() {
         resetTrackedReelsSession()
         activeShortVideoPackage = null
         overlayTargetPackage = null
+        isOverlayShowing = false
+        isOverlayExitInProgress = false
         super.onDestroy()
     }
 
@@ -1377,6 +1392,8 @@ class MindGuardAccessibilityService : AccessibilityService() {
         private const val ACCESSIBILITY_NOTIFICATION_TIMEOUT_MS = 100L
         private const val MIN_VIEWER_HEIGHT_FRACTION = 0.40f
         private const val MIN_VIEWER_WIDTH_FRACTION = 0.30f
+        private const val FULL_SCREEN_MEDIA_HEIGHT_FRACTION = 0.65f
+        private const val FULL_SCREEN_MEDIA_WIDTH_FRACTION = 0.45f
 
         // YouTube Shorts view IDs
         private val YOUTUBE_SHORTS_VIEW_IDS = listOf(

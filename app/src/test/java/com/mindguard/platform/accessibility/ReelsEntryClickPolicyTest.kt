@@ -1,0 +1,54 @@
+package com.mindguard.platform.accessibility
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ReelsEntryClickPolicyTest {
+    @Test
+    fun facebookReelsTabIsAnEntryButRegularPostTextAndPlayerIdAreNot() {
+        assertTrue(
+            ReelsEntryClickPolicy.isEntryClick(
+                "com.facebook.katana",
+                "Reels tab",
+                "com.facebook.katana:id/reels_tab"
+            )
+        )
+        assertFalse(
+            ReelsEntryClickPolicy.isEntryClick(
+                "com.facebook.katana",
+                "A video about reels and travel",
+                "com.facebook.katana:id/reel_video_view"
+            )
+        )
+    }
+
+    @Test
+    fun instagramClipsEntryIsRecognizedButVideoViewIdAloneIsNot() {
+        assertTrue(
+            ReelsEntryClickPolicy.isEntryClick(
+                "com.instagram.android",
+                "Clips",
+                ""
+            )
+        )
+        assertFalse(
+            ReelsEntryClickPolicy.isEntryClick(
+                "com.instagram.android",
+                "",
+                "com.instagram.android:id/reel_video_view"
+            )
+        )
+    }
+
+    @Test
+    fun tiktokHomeFeedEntryRemainsRecognized() {
+        assertTrue(
+            ReelsEntryClickPolicy.isEntryClick(
+                "com.zhiliaoapp.musically",
+                "For You",
+                ""
+            )
+        )
+    }
+}

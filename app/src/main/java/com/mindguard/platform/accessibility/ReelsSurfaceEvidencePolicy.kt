@@ -12,71 +12,74 @@ internal data class ReelsSurfaceEvidence(
     val hasLikeAction: Boolean = false,
     val hasCommentAction: Boolean = false,
     val hasShareAction: Boolean = false,
-    val hasVerticalActionRail: Boolean = false,
+    val hasVerticalActionRail: Boolean = false
 ) {
     val actionCount: Int
         get() = listOf(hasLikeAction, hasCommentAction, hasShareAction).count { it }
 }
 
-/** Multi-signal rules: a generic feed or an isolated button is not enough, but TikTok main feed IS Reels. */
+/** Multi-signal rules: generic scrolling, a video, or an action button alone is not Reels evidence. */
 internal object ReelsSurfaceEvidencePolicy {
     fun isTikTokSurface(evidence: ReelsSurfaceEvidence, reelsEntryClicked: Boolean): Boolean {
         if (reelsEntryClicked) return true
-        // If explicitly on a non-Reels tab (Profile, Inbox, Search) without video content, not Reels
-        if (evidence.selectedNonReelsTab && !evidence.largeReelsNode && !evidence.largeMediaNode && !evidence.largeVerticalScroller) {
-            return false
-        }
-        // Strong signals: large video player or reels node
+        if (evidence.selectedNonReelsTab) return false
         if (evidence.largeReelsNode || evidence.largeMediaNode) return true
-        // TikTok main feed ("For You", "Following") IS a Reels feed
-        return evidence.largeVerticalScroller && (evidence.actionCount >= 1 || evidence.reelsLabelVisible || evidence.feedLabelVisible)
+        return evidence.largeVerticalScroller &&
+                (evidence.actionCount >= 1 || evidence.reelsLabelVisible || evidence.feedLabelVisible)
     }
 
-    fun isInstagramOrFacebookSurface(
-        evidence: ReelsSurfaceEvidence,
-        reelsEntryClicked: Boolean,
-    ): Boolean {
+    /** Instagram's existing working path is preserved, but ordinary Home posts need stronger proof. */
+    fun isInstagramSurface(evidence: ReelsSurfaceEvidence, reelsEntryClicked: Boolean): Boolean {
         if (reelsEntryClicked) return true
-
-        // CRITICAL: If explicitly on a non-Reels tab (Home/الرئيسية, Profile, Search, DMs, Marketplace)
-        // and NOT inside a dedicated Reels viewer node, return false immediately.
-        // This prevents blocking the main/home feed.
-        // BUT: If there's a large media node (full-screen video player), it might be a Reels viewer opened from home feed
-        if (evidence.selectedNonReelsTab && !evidence.largeReelsNode && !evidence.largeMediaNode) {
-            return false
+        if (evidence.selectedNonReelsTab) {
+            return evidence.largeMediaNode && evidence.hasVerticalActionRail &&
+                    evidence.actionCount >= 2 &&
+                    (evidence.reelsLabelVisible || evidence.largeReelsNode)
         }
-
-        // Strong Reels signals: explicit selected Reels tab or full-screen Reels viewer node
         if (evidence.selectedReelsTab || evidence.largeReelsNode) return true
+        if (evidence.largeMediaNode && evidence.hasVerticalActionRail && evidence.actionCount >= 2) return true
+        if (evidence.largeMediaNode && evidence.reelsLabelVisible && evidence.actionCount >= 3) return true
+        return evidence.largeVerticalScroller && evidence.reelsLabelVisible &&
+                evidence.hasVerticalActionRail && evidence.actionCount >= 2
+    }
 
-        // Dedicated Reels player structure: full-screen video player with vertical action rail (like/comment/share)
-        // This is the key indicator of the Reels viewer screen
-        if (evidence.largeMediaNode && evidence.hasVerticalActionRail) return true
-
-        // Reels viewer with visible Reels label and vertical action rail
-        if (evidence.largeMediaNode && evidence.reelsLabelVisible && evidence.hasVerticalActionRail) return true
-
-        // Vertical scroller (feed) with Reels label and action rail
-        if (evidence.largeVerticalScroller && evidence.hasVerticalActionRail && evidence.reelsLabelVisible) return true
-
-        // More lenient detection for Instagram/Facebook:
-        // Full-screen video player with ANY action button (like/comment/share)
-        if (evidence.largeMediaNode && evidence.actionCount >= 1) return true
-
-        // Vertical scroller with Reels label and any action buttons (not requiring vertical rail)
-        if (evidence.largeVerticalScroller && evidence.reelsLabelVisible && evidence.actionCount >= 1) return true
-
-        // Large media node with Reels label visible (even without action rail)
-        if (evidence.largeMediaNode && evidence.reelsLabelVisible) return true
-
-        // FACEBOOK-SPECIFIC: Detect Reels viewer via class name patterns
-        // Facebook Reels viewer often has specific class names like "ReelsPlayer", "ReelsFragment", etc.
-        // This helps when view IDs don't match but the class structure indicates Reels viewer
-        if (evidence.largeMediaNode && evidence.hasLikeAction && evidence.hasCommentAction) {
-            // Full-screen video with both like and comment = very likely Reels viewer
+    /**
+     * Facebook-specific fallback supports Reels trees with no explicit Reels text or ID
+     * when a tall player, a vertical action rail, and all three independent actions agree.
+     */
+    fun isFacebookSurface(evidence: ReelsSurfaceEvidence, reelsEntryClicked: Boolean): Boolean {
+        if (reelsEntryClicked) return true
+        if (evidence.selectedNonReelsTab) {
+            return evidence.largeMediaNode && evidence.hasVerticalActionRail &&
+                    evidence.actionCount >= 2 &&
+                    (evidence.reelsLabelVisible || evidence.largeReelsNode)
+        }
+        if (evidence.selectedReelsTab || evidence.largeReelsNode) return true
+        if (evidence.largeMediaNode && evidence.hasVerticalActionRail && evidence.actionCount >= 2) {
             return true
         }
+        if (evidence.largeMediaNode && evidence.reelsLabelVisible && evidence.actionCount >= 3) {
+            return true
+        }
+        if (evidence.largeVerticalScroller && evidence.hasVerticalActionRail &&
+            evidence.reelsLabelVisible && evidence.actionCount >= 2
+        ) return true
+        return evidence.largeVerticalScroller && evidence.hasVerticalActionRail && evidence.actionCount >= 3
+    }
+}
 
-        return false
+/** Keeps a tracked session only through a brief evidence gap, never after a confirmed non-Reels tab. */
+internal object ReelsSurfaceSessionPolicy {
+    fun shouldKeepAfterMiss(
+        activeSurfaceMatchesPackage: Boolean,
+        nowMillis: Long,
+        lastConfirmedAtMillis: Long,
+        gracePeriodMillis: Long,
+        confirmedNonReelsSurface: Boolean
+    ): Boolean {
+        if (!activeSurfaceMatchesPackage || confirmedNonReelsSurface || nowMillis < lastConfirmedAtMillis) {
+            return false
+        }
+        return nowMillis - lastConfirmedAtMillis <= gracePeriodMillis
     }
 }

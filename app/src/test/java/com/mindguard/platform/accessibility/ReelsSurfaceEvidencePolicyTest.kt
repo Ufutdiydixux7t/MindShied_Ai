@@ -6,113 +6,100 @@ import org.junit.Test
 
 class ReelsSurfaceEvidencePolicyTest {
     @Test
-    fun instagramReelsDetectedFromFullHeightVideoAndLikeCommentActions() {
+    fun facebookHomeWithVideosActionsAndReelsTabIsNotReels() {
         val evidence = ReelsSurfaceEvidence(
-            largeMediaNode = true,
+            selectedNonReelsTab = true,
+            reelsLabelVisible = true,
+            largeVerticalScroller = true,
+            hasLikeAction = true,
+            hasCommentAction = true,
+            hasShareAction = true
+        )
+
+        assertFalse(ReelsSurfaceEvidencePolicy.isFacebookSurface(evidence, false))
+    }
+
+    @Test
+    fun facebookProfileWithScrollableVideoContentIsNotReels() {
+        val evidence = ReelsSurfaceEvidence(
+            selectedNonReelsTab = true,
+            largeVerticalScroller = true,
             hasLikeAction = true,
             hasCommentAction = true
         )
 
-        assertTrue(ReelsSurfaceEvidencePolicy.isInstagramOrFacebookSurface(evidence, false))
+        assertFalse(ReelsSurfaceEvidencePolicy.isFacebookSurface(evidence, false))
     }
 
     @Test
-    fun instagramReelsDetectedFromFullHeightVideoWithAnyAction() {
-        // More lenient: full-screen video with any action button
-        val evidence = ReelsSurfaceEvidence(
-            largeMediaNode = true,
-            hasLikeAction = true
-        )
-
-        assertTrue(ReelsSurfaceEvidencePolicy.isInstagramOrFacebookSurface(evidence, false))
-    }
-
-    @Test
-    fun instagramReelsDetectedFromFullHeightVideoWithReelsLabel() {
-        // Full-screen video with Reels label visible
-        val evidence = ReelsSurfaceEvidence(
-            largeMediaNode = true,
-            reelsLabelVisible = true
-        )
-
-        assertTrue(ReelsSurfaceEvidencePolicy.isInstagramOrFacebookSurface(evidence, false))
-    }
-
-    @Test
-    fun facebookReelsDetectedFromTallScrollerAndVerticalActionRail() {
-        val evidence = ReelsSurfaceEvidence(
-            largeVerticalScroller = true,
-            hasLikeAction = true,
-            hasCommentAction = true,
-            hasShareAction = true,
-            hasVerticalActionRail = true,
-            reelsLabelVisible = true  // Need Reels label for this detection path
-        )
-
-        assertTrue(ReelsSurfaceEvidencePolicy.isInstagramOrFacebookSurface(evidence, false))
-    }
-
-    @Test
-    fun facebookReelsDetectedFromTallScrollerWithReelsLabelAndActions() {
-        // More lenient: vertical scroller with Reels label and any actions
-        val evidence = ReelsSurfaceEvidence(
-            largeVerticalScroller = true,
-            hasLikeAction = true,
-            hasCommentAction = true,
-            reelsLabelVisible = true
-        )
-
-        assertTrue(ReelsSurfaceEvidencePolicy.isInstagramOrFacebookSurface(evidence, false))
-    }
-
-    @Test
-    fun selectedReelsTabAndReelsEntryClickAreStrongSignals() {
+    fun facebookReelsDetectedFromSelectedReelsTabOrDedicatedViewerNode() {
         assertTrue(
-            ReelsSurfaceEvidencePolicy.isInstagramOrFacebookSurface(
+            ReelsSurfaceEvidencePolicy.isFacebookSurface(
                 ReelsSurfaceEvidence(selectedReelsTab = true),
                 false
             )
         )
         assertTrue(
-            ReelsSurfaceEvidencePolicy.isInstagramOrFacebookSurface(
-                ReelsSurfaceEvidence(),
-                true
+            ReelsSurfaceEvidencePolicy.isFacebookSurface(
+                ReelsSurfaceEvidence(largeReelsNode = true),
+                false
             )
         )
     }
 
     @Test
-    fun ordinaryScrollableFeedWithHorizontalActionsIsNotEnough() {
+    fun facebookReelsDetectedByTallPlayerAndVerticalLikeCommentRail() {
+        val evidence = ReelsSurfaceEvidence(
+            largeMediaNode = true,
+            hasLikeAction = true,
+            hasCommentAction = true,
+            hasVerticalActionRail = true
+        )
+
+        assertTrue(ReelsSurfaceEvidencePolicy.isFacebookSurface(evidence, false))
+    }
+
+    @Test
+    fun facebookReelsCanBeDetectedWithoutLabelWhenAllThreeRailActionsExist() {
         val evidence = ReelsSurfaceEvidence(
             largeVerticalScroller = true,
             hasLikeAction = true,
             hasCommentAction = true,
             hasShareAction = true,
-            reelsLabelVisible = true,
-            feedLabelVisible = true
+            hasVerticalActionRail = true
         )
 
-        // This test now expects TRUE because the new logic detects this as Reels
-        // (vertical scroller + Reels label + action buttons)
-        assertTrue(ReelsSurfaceEvidencePolicy.isInstagramOrFacebookSurface(evidence, false))
-        // TikTok main feed IS Reels, so this also returns true for TikTok
-        assertTrue(ReelsSurfaceEvidencePolicy.isTikTokSurface(evidence, false))
+        assertTrue(ReelsSurfaceEvidencePolicy.isFacebookSurface(evidence, false))
     }
 
     @Test
-    fun tiktokUsesTallMediaOrCombinedActionAndScrollSignals() {
-        assertTrue(
-            ReelsSurfaceEvidencePolicy.isTikTokSurface(
-                ReelsSurfaceEvidence(largeMediaNode = true),
+    fun singleVideoActionOrHorizontalHomeActionsAreNotEnoughForFacebook() {
+        assertFalse(
+            ReelsSurfaceEvidencePolicy.isFacebookSurface(
+                ReelsSurfaceEvidence(largeMediaNode = true, hasLikeAction = true),
                 false
             )
         )
-        assertTrue(
-            ReelsSurfaceEvidencePolicy.isTikTokSurface(
+        assertFalse(
+            ReelsSurfaceEvidencePolicy.isFacebookSurface(
+                ReelsSurfaceEvidence(
+                    largeMediaNode = true,
+                    reelsLabelVisible = true,
+                    hasLikeAction = true,
+                    hasCommentAction = true,
+                    hasShareAction = true
+                ),
+                false
+            )
+        )
+        assertFalse(
+            ReelsSurfaceEvidencePolicy.isFacebookSurface(
                 ReelsSurfaceEvidence(
                     largeVerticalScroller = true,
+                    reelsLabelVisible = true,
                     hasLikeAction = true,
-                    hasCommentAction = true
+                    hasCommentAction = true,
+                    hasShareAction = true
                 ),
                 false
             )
@@ -120,30 +107,141 @@ class ReelsSurfaceEvidencePolicyTest {
     }
 
     @Test
-    fun selectedNonReelsTabOverridesWeakTikTokSignals() {
+    fun instagramReelsSignalsRemainSupported() {
+        assertTrue(
+            ReelsSurfaceEvidencePolicy.isInstagramSurface(
+                ReelsSurfaceEvidence(selectedReelsTab = true),
+                false
+            )
+        )
+        assertTrue(
+            ReelsSurfaceEvidencePolicy.isInstagramSurface(
+                ReelsSurfaceEvidence(
+                    largeMediaNode = true,
+                    hasLikeAction = true,
+                    hasCommentAction = true,
+                    hasVerticalActionRail = true
+                ),
+                false
+            )
+        )
+        assertTrue(
+            ReelsSurfaceEvidencePolicy.isInstagramSurface(
+                ReelsSurfaceEvidence(),
+                reelsEntryClicked = true
+            )
+        )
+    }
+
+    @Test
+    fun instagramHomeIsNotDetectedFromOrdinaryFeedContent() {
         val evidence = ReelsSurfaceEvidence(
             selectedNonReelsTab = true,
+            reelsLabelVisible = true,
+            largeVerticalScroller = true,
+            hasLikeAction = true,
+            hasCommentAction = true,
+            hasShareAction = true
+        )
+
+        assertFalse(ReelsSurfaceEvidencePolicy.isInstagramSurface(evidence, false))
+    }
+
+    @Test
+    fun tiktokMainFeedRemainsReelsAndSelectedProfileWithoutVideoIsNot() {
+        assertTrue(
+            ReelsSurfaceEvidencePolicy.isTikTokSurface(
+                ReelsSurfaceEvidence(largeVerticalScroller = true, hasLikeAction = true),
+                false
+            )
+        )
+        assertFalse(
+            ReelsSurfaceEvidencePolicy.isTikTokSurface(
+                ReelsSurfaceEvidence(
+                    selectedNonReelsTab = true,
+                    largeMediaNode = true,
+                    largeVerticalScroller = true,
+                    hasLikeAction = true
+                ),
+                false
+            )
+        )
+    }
+
+    @Test
+    fun temporaryEvidenceMissKeepsSessionOnlyDuringGracePeriod() {
+        assertTrue(
+            ReelsSurfaceSessionPolicy.shouldKeepAfterMiss(
+                activeSurfaceMatchesPackage = true,
+                nowMillis = 1_500L,
+                lastConfirmedAtMillis = 1_000L,
+                gracePeriodMillis = 1_200L,
+                confirmedNonReelsSurface = false
+            )
+        )
+        assertFalse(
+            ReelsSurfaceSessionPolicy.shouldKeepAfterMiss(
+                activeSurfaceMatchesPackage = true,
+                nowMillis = 2_201L,
+                lastConfirmedAtMillis = 1_000L,
+                gracePeriodMillis = 1_200L,
+                confirmedNonReelsSurface = false
+            )
+        )
+    }
+
+    @Test
+    fun confirmedHomeOrProfileEndsSessionImmediately() {
+        assertFalse(
+            ReelsSurfaceSessionPolicy.shouldKeepAfterMiss(
+                activeSurfaceMatchesPackage = true,
+                nowMillis = 1_100L,
+                lastConfirmedAtMillis = 1_000L,
+                gracePeriodMillis = 1_200L,
+                confirmedNonReelsSurface = true
+            )
+        )
+    }
+
+    @Test
+    fun selectedHomeOrProfileIsNotOverriddenByReelsNodeAlone() {
+        val evidence = ReelsSurfaceEvidence(
+            selectedNonReelsTab = true,
+            largeReelsNode = true,
+            reelsLabelVisible = true,
             largeVerticalScroller = true,
             hasLikeAction = true,
             hasCommentAction = true
         )
 
-        // For TikTok, the main feed IS Reels, so large vertical scroller with actions = Reels
-        // This test documents the TikTok-specific behavior
-        assertTrue(ReelsSurfaceEvidencePolicy.isTikTokSurface(evidence, false))
+        assertFalse(ReelsSurfaceEvidencePolicy.isFacebookSurface(evidence, false))
+        assertFalse(ReelsSurfaceEvidencePolicy.isInstagramSurface(evidence, false))
     }
 
     @Test
-    fun selectedNonReelsTabWithoutVideoContentIsNotReels() {
-        // If explicitly on non-Reels tab AND no video content, should not be Reels
-        val evidence = ReelsSurfaceEvidence(
+    fun selectedNonReelsTabNeedsCompleteFullscreenViewerEvidence() {
+        val weakEvidence = ReelsSurfaceEvidence(
             selectedNonReelsTab = true,
-            largeVerticalScroller = false,
-            largeReelsNode = false,
-            largeMediaNode = false
+            largeMediaNode = true,
+            hasLikeAction = true,
+            hasCommentAction = true,
+            hasVerticalActionRail = true
+        )
+        val strongEvidence = weakEvidence.copy(reelsLabelVisible = true)
+
+        assertFalse(ReelsSurfaceEvidencePolicy.isFacebookSurface(weakEvidence, false))
+        assertTrue(ReelsSurfaceEvidencePolicy.isFacebookSurface(strongEvidence, false))
+    }
+
+    @Test
+    fun ordinaryLargeVideoWithHorizontalActionsIsNotInstagramReels() {
+        val evidence = ReelsSurfaceEvidence(
+            largeMediaNode = true,
+            hasLikeAction = true,
+            hasCommentAction = true,
+            hasShareAction = true
         )
 
-        assertFalse(ReelsSurfaceEvidencePolicy.isTikTokSurface(evidence, false))
-        assertFalse(ReelsSurfaceEvidencePolicy.isInstagramOrFacebookSurface(evidence, false))
+        assertFalse(ReelsSurfaceEvidencePolicy.isInstagramSurface(evidence, false))
     }
 }
