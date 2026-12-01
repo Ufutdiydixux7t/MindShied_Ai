@@ -1022,27 +1022,6 @@ class MindGuardAccessibilityService : AccessibilityService() {
                 Log.i(TAG, "blocking_overlay_button_clicked package=$overlayTargetPackage")
                 requestOverlayExit("overlay_button")
             }
-            setOnTouchListener { view, event ->
-                when (event.actionMasked) {
-                    android.view.MotionEvent.ACTION_DOWN -> {
-                        view.isPressed = true
-                        true
-                    }
-                    android.view.MotionEvent.ACTION_MOVE -> true
-                    android.view.MotionEvent.ACTION_UP -> {
-                        val wasPressedInside = event.x >= 0 && event.x < view.width &&
-                                event.y >= 0 && event.y < view.height
-                        view.isPressed = false
-                        if (wasPressedInside) view.performClick()
-                        true
-                    }
-                    android.view.MotionEvent.ACTION_CANCEL -> {
-                        view.isPressed = false
-                        true
-                    }
-                    else -> true
-                }
-            }
         }
 
         content.addView(title, LinearLayout.LayoutParams(-1, -2).apply {
