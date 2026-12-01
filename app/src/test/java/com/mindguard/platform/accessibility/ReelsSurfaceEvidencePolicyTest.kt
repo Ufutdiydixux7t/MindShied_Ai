@@ -73,6 +73,18 @@ class ReelsSurfaceEvidencePolicyTest {
     }
 
     @Test
+    fun facebookReelsRailWithTwoAvailableActionsDoesNotNeedTheMissingLabelOrThirdAction() {
+        val evidence = ReelsSurfaceEvidence(
+            largeVerticalScroller = true,
+            hasLikeAction = true,
+            hasCommentAction = true,
+            hasVerticalActionRail = true
+        )
+
+        assertTrue(ReelsSurfaceEvidencePolicy.isFacebookSurface(evidence, false))
+    }
+
+    @Test
     fun singleVideoActionOrHorizontalHomeActionsAreNotEnoughForFacebook() {
         assertFalse(
             ReelsSurfaceEvidencePolicy.isFacebookSurface(
@@ -85,6 +97,16 @@ class ReelsSurfaceEvidencePolicyTest {
                 ReelsSurfaceEvidence(
                     largeMediaNode = true,
                     reelsLabelVisible = true,
+                    hasLikeAction = true,
+                    hasCommentAction = true
+                ),
+                false
+            )
+        )
+        assertFalse(
+            ReelsSurfaceEvidencePolicy.isFacebookSurface(
+                ReelsSurfaceEvidence(
+                    largeMediaNode = true,
                     hasLikeAction = true,
                     hasCommentAction = true,
                     hasShareAction = true
@@ -131,6 +153,17 @@ class ReelsSurfaceEvidencePolicyTest {
                 reelsEntryClicked = true
             )
         )
+    }
+
+    @Test
+    fun instagramLargePlayerAndTwoActionsWorkEvenWhenActionBoundsAreMissing() {
+        val evidence = ReelsSurfaceEvidence(
+            largeMediaNode = true,
+            hasLikeAction = true,
+            hasCommentAction = true
+        )
+
+        assertTrue(ReelsSurfaceEvidencePolicy.isInstagramSurface(evidence, false))
     }
 
     @Test
@@ -234,9 +267,11 @@ class ReelsSurfaceEvidencePolicyTest {
     }
 
     @Test
-    fun ordinaryLargeVideoWithHorizontalActionsIsNotInstagramReels() {
+    fun selectedInstagramHomeWithLargeVideoAndHorizontalActionsIsNotReels() {
         val evidence = ReelsSurfaceEvidence(
+            selectedNonReelsTab = true,
             largeMediaNode = true,
+            reelsLabelVisible = true,
             hasLikeAction = true,
             hasCommentAction = true,
             hasShareAction = true

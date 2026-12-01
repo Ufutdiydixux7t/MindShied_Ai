@@ -14,6 +14,13 @@ class ReelsEntryClickPolicyTest {
                 "com.facebook.katana:id/reels_tab"
             )
         )
+        assertTrue(
+            ReelsEntryClickPolicy.isEntryClick(
+                "com.facebook.katana",
+                "Reels, tab 3 of 5",
+                ""
+            )
+        )
         assertFalse(
             ReelsEntryClickPolicy.isEntryClick(
                 "com.facebook.katana",

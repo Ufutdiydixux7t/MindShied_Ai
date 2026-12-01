@@ -71,28 +71,37 @@ class MindGuardAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        // Keep the event configuration active after Android rebinds the service.
-        setServiceInfo(AccessibilityServiceInfo().apply {
-            eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+        // Update the XML-provided service info in place so XML capabilities (including key filtering)
+        // are not lost when Android reconnects the service.
+        val info = serviceInfo ?: run {
+            Log.e(TAG, "accessibility_service_info_missing")
+            return
+        }
+        info.apply {
+            eventTypes = eventTypes or AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
                     AccessibilityEvent.TYPE_WINDOWS_CHANGED or
                     AccessibilityEvent.TYPE_VIEW_CLICKED or
                     AccessibilityEvent.TYPE_VIEW_SELECTED or
                     AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
                     AccessibilityEvent.TYPE_VIEW_SCROLLED
             feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
-            flags = AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+            flags = flags or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
                     AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                     AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS or
                     AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
             notificationTimeout = ACCESSIBILITY_NOTIFICATION_TIMEOUT_MS
-        })
+        }
+        setServiceInfo(info)
+        Log.i(TAG, "accessibility_service_ready keyFilter=" +
+                ((info.flags and AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS) != 0) +
+                " capabilities=${info.capabilities}")
     }
 
     /** The overlay is owned by this service, so handle physical Back here rather than in Compose. */
     override fun onKeyEvent(event: KeyEvent): Boolean {
         if (!isOverlayShowing || event.keyCode != KeyEvent.KEYCODE_BACK) return false
         if (event.action == KeyEvent.ACTION_UP && event.repeatCount == 0) {
-            mainHandler.post { handleOverlayExit("hardware_back") }
+            requestOverlayExit("hardware_back")
         }
         // Consume both key-down and key-up while the blocking window is visible.
         return true
@@ -950,7 +959,15 @@ class MindGuardAccessibilityService : AccessibilityService() {
             setBackgroundColor(Color.WHITE)
             // Remove click listeners from root and content to avoid intercepting button clicks
             isClickable = false
-            isFocusable = false
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setOnKeyListener { _, keyCode, event ->
+                if (keyCode != KeyEvent.KEYCODE_BACK) return@setOnKeyListener false
+                if (event.action == KeyEvent.ACTION_UP && event.repeatCount == 0) {
+                    requestOverlayExit("overlay_window_back")
+                }
+                true
+            }
         }
         root.addView(
             OverlayWaveView(this, top = true),
@@ -1001,7 +1018,31 @@ class MindGuardAccessibilityService : AccessibilityService() {
             elevation = 6 * resources.displayMetrics.density
             isClickable = true
             isFocusable = true
-            setOnClickListener { handleOverlayExit("overlay_button") }
+            setOnClickListener {
+                Log.i(TAG, "blocking_overlay_button_clicked package=$overlayTargetPackage")
+                requestOverlayExit("overlay_button")
+            }
+            setOnTouchListener { view, event ->
+                when (event.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        view.isPressed = true
+                        true
+                    }
+                    android.view.MotionEvent.ACTION_MOVE -> true
+                    android.view.MotionEvent.ACTION_UP -> {
+                        val wasPressedInside = event.x >= 0 && event.x < view.width &&
+                                event.y >= 0 && event.y < view.height
+                        view.isPressed = false
+                        if (wasPressedInside) view.performClick()
+                        true
+                    }
+                    android.view.MotionEvent.ACTION_CANCEL -> {
+                        view.isPressed = false
+                        true
+                    }
+                    else -> true
+                }
+            }
         }
 
         content.addView(title, LinearLayout.LayoutParams(-1, -2).apply {
@@ -1030,6 +1071,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
             reelsOverlay = root
             isOverlayShowing = true
             isOverlayExitInProgress = false
+            root.requestFocus()
             Log.i(TAG, "blocking_overlay_shown package=$packageName reason=usage_limit_exceeded")
         } else {
             overlayTargetPackage = null
@@ -1043,7 +1085,11 @@ class MindGuardAccessibilityService : AccessibilityService() {
      * Works from overlay context where performGlobalAction may not work.
      */
     private fun exitToDeviceHomeScreen(): Boolean {
-        val homeActionResult = performGlobalAction(GLOBAL_ACTION_HOME)
+        val homeActionResult = runCatching { performGlobalAction(GLOBAL_ACTION_HOME) }
+            .getOrElse { error ->
+                Log.w(TAG, "device_home_global_action_failed", error)
+                false
+            }
         if (homeActionResult) {
             Log.i(TAG, "device_home_exit GLOBAL_ACTION_HOME succeeded")
             return true
@@ -1070,6 +1116,14 @@ class MindGuardAccessibilityService : AccessibilityService() {
         return false
     }
 
+    private fun requestOverlayExit(trigger: String) {
+        if (!isOverlayShowing) {
+            Log.w(TAG, "overlay_exit_ignored_not_showing trigger=$trigger")
+            return
+        }
+        mainHandler.post { handleOverlayExit(trigger) }
+    }
+
     private fun handleOverlayExit(trigger: String) {
         if (isOverlayExitInProgress) {
             Log.d(TAG, "overlay_exit_ignored_in_progress trigger=$trigger")
@@ -1079,58 +1133,91 @@ class MindGuardAccessibilityService : AccessibilityService() {
         val targetPackage = overlayTargetPackage ?: activeShortVideoPackage ?: trackedPackage
         Log.i(TAG, "overlay_exit_requested trigger=$trigger targetPackage=${targetPackage ?: "unknown"}")
 
-        removeReelsOverlay()
-        mainHandler.removeCallbacks(reelsMonitor)
-        endReelsSession()
-        activeShortVideoPackage = null
-        overlayTargetPackage = null
-        suppressReelsUntil = SystemClock.elapsedRealtime() + BLOCK_SUPPRESSION_MS
+        try {
+            removeReelsOverlay()
+            mainHandler.removeCallbacks(reelsMonitor)
+            runCatching { endReelsSession() }
+                .onFailure { Log.e(TAG, "overlay_exit_session_flush_failed", it) }
+            activeShortVideoPackage = null
+            overlayTargetPackage = null
+            suppressReelsUntil = SystemClock.elapsedRealtime() + BLOCK_SUPPRESSION_MS
 
-        when (OverlayExitPolicy.destinationFor(targetPackage)) {
-            OverlayExitDestination.DEVICE_HOME -> {
-                val exited = exitToDeviceHomeScreen()
-                if (!exited) Log.e(TAG, "overlay_exit_destination_failed route=device_home")
-            }
-            OverlayExitDestination.APP_HOME -> {
-                val navigated = targetPackage?.let(::returnToAppHome) == true
-                if (navigated && targetPackage != null) {
-                    mainHandler.postDelayed(
-                        { recheckProtectedSurfaceAfterNavigation(targetPackage, retriesRemaining = 1) },
-                        HOME_NAVIGATION_RECHECK_MS
-                    )
-                } else {
-                    Log.w(TAG, "app_home_navigation_failed_fallback_to_device_home package=$targetPackage")
-                    if (!exitToDeviceHomeScreen()) {
-                        Log.e(TAG, "overlay_exit_destination_failed route=app_and_device_home")
+            when (OverlayExitPolicy.destinationFor(targetPackage)) {
+                OverlayExitDestination.DEVICE_HOME -> {
+                    val exited = exitToDeviceHomeScreen()
+                    if (!exited) Log.e(TAG, "overlay_exit_destination_failed route=device_home")
+                }
+                OverlayExitDestination.APP_HOME -> {
+                    val navigated = targetPackage?.let(::returnToAppHome) == true
+                    if (navigated && targetPackage != null) {
+                        mainHandler.postDelayed(
+                            { recheckProtectedSurfaceAfterNavigation(targetPackage, retriesRemaining = 1) },
+                            HOME_NAVIGATION_RECHECK_MS
+                        )
+                    } else {
+                        Log.w(TAG, "app_home_navigation_failed_fallback_to_device_home package=$targetPackage")
+                        if (!exitToDeviceHomeScreen()) {
+                            Log.e(TAG, "overlay_exit_destination_failed route=app_and_device_home")
+                        }
                     }
                 }
             }
+        } catch (error: Exception) {
+            Log.e(TAG, "overlay_exit_unexpected_failure fallback=device_home", error)
+            removeReelsOverlay()
+            activeShortVideoPackage = null
+            overlayTargetPackage = null
+            resetTrackedReelsSession()
+            exitToDeviceHomeScreen()
+        } finally {
+            mainHandler.postDelayed({ isOverlayExitInProgress = false }, BLOCK_SUPPRESSION_MS)
         }
-        mainHandler.postDelayed({ isOverlayExitInProgress = false }, BLOCK_SUPPRESSION_MS)
     }
 
     private fun returnToAppHome(packageName: String): Boolean {
-        if (clickAppHomeTab(packageName)) {
-            Log.i(TAG, "app_home_navigation package=$packageName method=accessibility_tab")
-            return true
-        }
-        val launchIntent = runCatching {
-            packageManager.getLaunchIntentForPackage(packageName)
-        }.getOrNull() ?: return false
-        return runCatching {
-            launchIntent.addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                        Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
-            )
-            startActivity(launchIntent)
-            Log.i(TAG, "app_home_navigation package=$packageName method=launch_activity")
-            true
-        }.getOrElse { error ->
-            Log.w(TAG, "app_home_navigation_launch_failed package=$packageName", error)
-            false
-        }
+        // Let WindowManager restore the target app's accessibility root after removing our overlay.
+        mainHandler.postDelayed({
+            if (clickAppHomeTab(packageName)) {
+                Log.i(TAG, "app_home_navigation package=$packageName method=accessibility_tab")
+                return@postDelayed
+            }
+
+            val launchIntent = runCatching {
+                packageManager.getLaunchIntentForPackage(packageName)
+            }.getOrNull()
+            val launched = launchIntent?.let { intent ->
+                runCatching {
+                    intent.addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+                    )
+                    startActivity(intent)
+                    true
+                }.getOrElse { error ->
+                    Log.w(TAG, "app_home_navigation_launch_failed package=$packageName", error)
+                    false
+                }
+            } ?: false
+            if (launched) {
+                Log.i(TAG, "app_home_navigation package=$packageName method=launch_activity")
+                return@postDelayed
+            }
+
+            val backed = runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }
+                .getOrElse { error ->
+                    Log.w(TAG, "app_home_global_back_failed package=$packageName", error)
+                    false
+                }
+            if (backed) {
+                Log.i(TAG, "app_home_navigation package=$packageName method=single_global_back_fallback")
+            } else {
+                Log.w(TAG, "app_home_navigation_failed_fallback_to_device_home package=$packageName")
+                exitToDeviceHomeScreen()
+            }
+        }, OVERLAY_REMOVAL_SETTLE_MS)
+        return true
     }
 
     private fun clickAppHomeTab(packageName: String): Boolean {
@@ -1178,14 +1265,28 @@ class MindGuardAccessibilityService : AccessibilityService() {
     }
 
     private fun recheckProtectedSurfaceAfterNavigation(packageName: String, retriesRemaining: Int = 1) {
-        val rootPackage = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull()
+        val root = runCatching { rootInActiveWindow }.getOrNull()
+        if (root == null) {
+            if (retriesRemaining > 0) {
+                mainHandler.postDelayed(
+                    { recheckProtectedSurfaceAfterNavigation(packageName, retriesRemaining - 1) },
+                    HOME_NAVIGATION_RECHECK_MS
+                )
+            } else {
+                Log.w(TAG, "app_home_navigation_root_unavailable_fallback_to_device_home package=$packageName")
+                exitToDeviceHomeScreen()
+            }
+            return
+        }
+        val rootPackage = root.packageName?.toString()
         if (rootPackage != packageName) return
         val probeEvent = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
         try {
             probeEvent.packageName = packageName
             val stillOnReels = isShortVideoSurface(probeEvent, packageName)
-            if (!stillOnReels) {
-                Log.i(TAG, "app_home_navigation_verified package=$packageName")
+            val homeTabSelected = containsAnySelectedLabel(root, APP_HOME_TAB_LABELS, depth = 0)
+            if (!stillOnReels && homeTabSelected) {
+                Log.i(TAG, "app_home_navigation_verified package=$packageName selectedHome=true")
                 return
             }
 
@@ -1193,7 +1294,8 @@ class MindGuardAccessibilityService : AccessibilityService() {
                 val retried = clickAppHomeTab(packageName)
                 Log.w(
                     TAG,
-                    "app_home_navigation_still_on_reels package=$packageName retryClicked=$retried"
+                    "app_home_navigation_unconfirmed package=$packageName stillOnReels=$stillOnReels " +
+                            "selectedHome=$homeTabSelected retryClicked=$retried"
                 )
                 if (retried) {
                     mainHandler.postDelayed(
@@ -1204,16 +1306,19 @@ class MindGuardAccessibilityService : AccessibilityService() {
                 }
             }
 
-            if (ProtectionPreferences.isReelsEnabled(this, packageName) &&
-                hasExceededReelsLimit(packageName)
-            ) {
-                updateUsage(packageName, SystemClock.elapsedRealtime())
-                blockReelsSurface(packageName, "limit_still_exceeded_after_app_home")
-            } else {
-                Log.e(TAG, "app_home_navigation_not_confirmed package=$packageName")
+            Log.e(
+                TAG,
+                "app_home_navigation_not_confirmed_fallback_to_device_home " +
+                        "package=$packageName stillOnReels=$stillOnReels selectedHome=$homeTabSelected"
+            )
+            if (!exitToDeviceHomeScreen()) {
+                Log.e(TAG, "overlay_exit_failed_after_unconfirmed_app_home package=$packageName")
             }
         } catch (error: RuntimeException) {
             Log.w(TAG, "post_navigation_recheck_failed package=$packageName", error)
+            if (!exitToDeviceHomeScreen()) {
+                Log.e(TAG, "device_home_fallback_failed_after_navigation_error package=$packageName")
+            }
         } finally {
             probeEvent.recycle()
         }
@@ -1382,6 +1487,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
         private const val FROZEN_HOME_ACTION_COOLDOWN_MS = 300L
         private const val BLOCK_SUPPRESSION_MS = 3_500L
         private const val HOME_NAVIGATION_RECHECK_MS = 450L
+        private const val OVERLAY_REMOVAL_SETTLE_MS = 40L
         private const val DETECTION_LOG_INTERVAL_MS = 1_000L
         private const val IMPORTANT_DETECTION_LOG_INTERVAL_MS = 350L
         private const val CONTENT_CHANGE_DEBOUNCE_MS = 75L

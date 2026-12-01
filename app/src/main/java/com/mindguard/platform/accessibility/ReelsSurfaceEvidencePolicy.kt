@@ -37,15 +37,16 @@ internal object ReelsSurfaceEvidencePolicy {
                     (evidence.reelsLabelVisible || evidence.largeReelsNode)
         }
         if (evidence.selectedReelsTab || evidence.largeReelsNode) return true
-        if (evidence.largeMediaNode && evidence.hasVerticalActionRail && evidence.actionCount >= 2) return true
-        if (evidence.largeMediaNode && evidence.reelsLabelVisible && evidence.actionCount >= 3) return true
-        return evidence.largeVerticalScroller && evidence.reelsLabelVisible &&
-                evidence.hasVerticalActionRail && evidence.actionCount >= 2
+        // Keep the previously working Instagram path: a large player plus two independent actions.
+        if (evidence.largeMediaNode && evidence.actionCount >= 2) return true
+        // Some builds expose the vertical rail and actions but omit the player's resource ID.
+        if (evidence.largeVerticalScroller && evidence.hasVerticalActionRail && evidence.actionCount >= 2) return true
+        return false
     }
 
     /**
      * Facebook-specific fallback supports Reels trees with no explicit Reels text or ID
-     * when a tall player, a vertical action rail, and all three independent actions agree.
+     * when a tall player or vertical viewer scroller agrees with a vertical action rail.
      */
     fun isFacebookSurface(evidence: ReelsSurfaceEvidence, reelsEntryClicked: Boolean): Boolean {
         if (reelsEntryClicked) return true
@@ -58,13 +59,12 @@ internal object ReelsSurfaceEvidencePolicy {
         if (evidence.largeMediaNode && evidence.hasVerticalActionRail && evidence.actionCount >= 2) {
             return true
         }
-        if (evidence.largeMediaNode && evidence.reelsLabelVisible && evidence.actionCount >= 3) {
+        // The vertical arrangement is strong evidence even when the app omits the Reels label.
+        if (evidence.largeVerticalScroller && evidence.hasVerticalActionRail && evidence.actionCount >= 2) {
             return true
         }
-        if (evidence.largeVerticalScroller && evidence.hasVerticalActionRail &&
-            evidence.reelsLabelVisible && evidence.actionCount >= 2
-        ) return true
-        return evidence.largeVerticalScroller && evidence.hasVerticalActionRail && evidence.actionCount >= 3
+        if (evidence.largeMediaNode && evidence.reelsLabelVisible && evidence.actionCount >= 3) return true
+        return false
     }
 }
 

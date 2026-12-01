@@ -16,22 +16,27 @@ internal object ReelsEntryClickPolicy {
         fun exactLabel(labels: List<String>): Boolean = labels.any { label ->
             text == label || text == "$label tab" || text == "$label button"
         }
+        fun explicitTabDescription(labels: List<String>): Boolean =
+            exactLabel(labels) ||
+                    (labels.any(text::contains) &&
+                            listOf("tab", "button", "selected", "navigation", "تبويب", "محدد", "مختار")
+                                .any(text::contains))
         fun dedicatedTabId(vararg tokens: String): Boolean = tokens.any { token ->
             viewId.endsWith("/$token") || viewId.contains("/${token}_")
         }
 
         return when (packageName) {
             in instagramPackages ->
-                exactLabel(listOf("reels", "clips", "ريلز", "الريلز", "مقاطع ريلز")) ||
+                explicitTabDescription(listOf("reels", "clips", "ريلز", "الريلز", "مقاطع ريلز")) ||
                         dedicatedTabId("reels_tab", "clips_tab")
             in facebookPackages ->
-                exactLabel(listOf("reels", "shorts", "ريلز", "الريلز", "مقاطع ريلز")) ||
+                explicitTabDescription(listOf("reels", "shorts", "ريلز", "الريلز", "مقاطع ريلز")) ||
                         dedicatedTabId("reels_tab", "shorts_tab")
             in tiktokPackages ->
-                exactLabel(listOf("for you", "following", "home", "لك", "متابعة", "الرئيسية")) ||
+                explicitTabDescription(listOf("for you", "following", "home", "لك", "متابعة", "الرئيسية")) ||
                         dedicatedTabId("home_tab", "foryou_tab", "following_tab")
             "com.google.android.youtube" ->
-                exactLabel(listOf("shorts", "الشورتس")) ||
+                explicitTabDescription(listOf("shorts", "الشورتس")) ||
                         listOf(
                             "shorts_tab", "shorts_player", "reel_recycler",
                             "reel_watch_fragment_root", "reel_progress_bar"
