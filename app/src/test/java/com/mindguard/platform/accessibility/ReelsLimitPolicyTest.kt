@@ -6,11 +6,31 @@ import org.junit.Test
 
 class ReelsLimitPolicyTest {
     @Test
-    fun inactivePeriodDoesNotApplyGlobalZeroLimit() {
-        assertFalse(
+    fun inactivePeriodFallsBackToGlobalZeroLimitImmediately() {
+        assertTrue(
             ReelsLimitPolicy.isExceeded(
                 usedSeconds = 50_000L,
                 globalLimitMinutes = 0,
+                periodsEnabled = true,
+                activePeriodLimitMinutes = null
+            )
+        )
+    }
+
+    @Test
+    fun inactivePeriodFallsBackToPositiveGlobalLimit() {
+        assertFalse(
+            ReelsLimitPolicy.isExceeded(
+                usedSeconds = 59L,
+                globalLimitMinutes = 1,
+                periodsEnabled = true,
+                activePeriodLimitMinutes = null
+            )
+        )
+        assertTrue(
+            ReelsLimitPolicy.isExceeded(
+                usedSeconds = 60L,
+                globalLimitMinutes = 1,
                 periodsEnabled = true,
                 activePeriodLimitMinutes = null
             )

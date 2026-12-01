@@ -6,6 +6,13 @@ import org.junit.Test
 
 class ReelsSurfaceEvidencePolicyTest {
     @Test
+    fun youtubeShortsNeedsVisibleMarkerOrExplicitShortsEntryClick() {
+        assertTrue(ReelsSurfaceEvidencePolicy.isYouTubeShortsSurface(true, false))
+        assertTrue(ReelsSurfaceEvidencePolicy.isYouTubeShortsSurface(false, true))
+        assertFalse(ReelsSurfaceEvidencePolicy.isYouTubeShortsSurface(false, false))
+    }
+
+    @Test
     fun facebookHomeWithVideosActionsAndReelsTabIsNotReels() {
         val evidence = ReelsSurfaceEvidence(
             selectedNonReelsTab = true,
@@ -159,11 +166,23 @@ class ReelsSurfaceEvidencePolicyTest {
     fun instagramLargePlayerAndTwoActionsWorkEvenWhenActionBoundsAreMissing() {
         val evidence = ReelsSurfaceEvidence(
             largeMediaNode = true,
+            reelsLabelVisible = true,
             hasLikeAction = true,
             hasCommentAction = true
         )
 
         assertTrue(ReelsSurfaceEvidencePolicy.isInstagramSurface(evidence, false))
+    }
+
+    @Test
+    fun ordinaryInstagramVideoWithLikeAndCommentWithoutReelsContextIsNotReels() {
+        val evidence = ReelsSurfaceEvidence(
+            largeMediaNode = true,
+            hasLikeAction = true,
+            hasCommentAction = true
+        )
+
+        assertFalse(ReelsSurfaceEvidencePolicy.isInstagramSurface(evidence, false))
     }
 
     @Test

@@ -6,6 +6,31 @@ import org.junit.Test
 
 class ReelsEntryClickPolicyTest {
     @Test
+    fun youtubeShortsTabIsRecognizedButHomeIsNot() {
+        assertTrue(
+            ReelsEntryClickPolicy.isEntryClick(
+                "com.google.android.youtube",
+                "Shorts tab",
+                ""
+            )
+        )
+        assertFalse(
+            ReelsEntryClickPolicy.isEntryClick(
+                "com.google.android.youtube",
+                "Home tab",
+                ""
+            )
+        )
+        assertFalse(
+            ReelsEntryClickPolicy.isEntryClick(
+                "com.google.android.youtube",
+                "",
+                "com.google.android.youtube:id/shorts_player"
+            )
+        )
+    }
+
+    @Test
     fun facebookReelsTabIsAnEntryButRegularPostTextAndPlayerIdAreNot() {
         assertTrue(
             ReelsEntryClickPolicy.isEntryClick(

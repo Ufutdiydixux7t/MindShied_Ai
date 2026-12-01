@@ -34,6 +34,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
     private var cachedForegroundPackage: String? = null
     private var activeShortVideoPackage: String? = null
     private var overlayTargetPackage: String? = null
+    private var appHomeBackAttempted = false
     private var suppressReelsUntil = 0L
     private var isOverlayShowing = false
     private var isOverlayExitInProgress = false
@@ -55,6 +56,23 @@ class MindGuardAccessibilityService : AccessibilityService() {
                 flushTrackedReelsSeconds(now)
                 activeShortVideoPackage = null
                 resetTrackedReelsSession()
+                return
+            }
+
+            val probeEvent = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+            probeEvent.packageName = packageName
+            val reelsStillVisible = try {
+                isShortVideoSurface(probeEvent, packageName)
+            } catch (error: RuntimeException) {
+                Log.w(TAG, "reels_monitor_surface_check_failed package=$packageName", error)
+                false
+            } finally {
+                probeEvent.recycle()
+            }
+            if (!reelsStillVisible || activeShortVideoPackage != packageName) {
+                if (activeShortVideoPackage == packageName || trackedPackage == packageName) {
+                    endReelsSession()
+                }
                 return
             }
 
@@ -124,7 +142,10 @@ class MindGuardAccessibilityService : AccessibilityService() {
             if (activeShortVideoPackage != null) endReelsSession()
             return
         }
-        if (now < suppressReelsUntil) return
+        val freshUserInteraction = event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED ||
+                event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
+        if (ReelsBlockSuppressionPolicy.shouldSuppress(now, suppressReelsUntil, freshUserInteraction)) return
+        if (freshUserInteraction) suppressReelsUntil = 0L
 
         if (activeShortVideoPackage != null && activeShortVideoPackage != packageName) {
             endReelsSession()
@@ -327,8 +348,19 @@ class MindGuardAccessibilityService : AccessibilityService() {
         val evidence = if (root != null && packageName in SHORT_VIDEO_EVIDENCE_PACKAGES) {
             collectReelsSurfaceEvidence(root, packageName)
         } else ReelsSurfaceEvidence()
+        val youtubeNonReelsTabSelected = if (packageName == YOUTUBE_PACKAGE && root != null) {
+            remainingDetectionTreeNodes = MAX_DETECTION_TREE_NODES
+            containsAnySelectedLabel(root, YOUTUBE_NON_REELS_TAB_LABELS, depth = 0)
+        } else false
+        val youtubeShortsMarkerVisible = if (packageName == YOUTUBE_PACKAGE) {
+            remainingDetectionTreeNodes = MAX_DETECTION_TREE_NODES
+            isYoutubeShortsSurface(source, root)
+        } else false
         val detected = when (packageName) {
-            YOUTUBE_PACKAGE -> isYoutubeShortsSurface(source, root)
+            YOUTUBE_PACKAGE -> ReelsSurfaceEvidencePolicy.isYouTubeShortsSurface(
+                visibleShortsMarker = youtubeShortsMarkerVisible,
+                shortsEntryClicked = reelsEntryClicked
+            )
             TIKTOK_PACKAGE, TIKTOK_PACKAGE_ALT, TIKTOK_LITE_PACKAGE -> {
                 // Try new policy first, then fall back to permissive old logic
                 ReelsSurfaceEvidencePolicy.isTikTokSurface(evidence, reelsEntryClicked) ||
@@ -350,7 +382,8 @@ class MindGuardAccessibilityService : AccessibilityService() {
                     nowMillis = now,
                     lastConfirmedAtMillis = lastReelsConfirmedAt,
                     gracePeriodMillis = DETECTION_GRACE_MS,
-                    confirmedNonReelsSurface = evidence.selectedNonReelsTab
+                    confirmedNonReelsSurface = evidence.selectedNonReelsTab ||
+                            (packageName == YOUTUBE_PACKAGE && youtubeNonReelsTabSelected && !detected)
                 )
             ) {
                 logSurfaceDecision(packageName, event, detected = true, reason = "temporary_evidence_gap")
@@ -552,7 +585,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
             TIKTOK_PACKAGE, TIKTOK_PACKAGE_ALT, TIKTOK_LITE_PACKAGE -> TIKTOK_NON_REELS_LABELS
             INSTAGRAM_PACKAGE, INSTAGRAM_LITE_PACKAGE -> INSTAGRAM_NON_REELS_LABELS
             FACEBOOK_PACKAGE, FACEBOOK_LITE_PACKAGE -> FACEBOOK_NON_REELS_LABELS
-            YOUTUBE_PACKAGE -> listOf("home", "الرئيسية", "الصفحة الرئيسية", "search", "البحث")
+            YOUTUBE_PACKAGE -> YOUTUBE_NON_REELS_TAB_LABELS
             else -> emptyList()
         }
         val normalized = text.trim().lowercase()
@@ -572,7 +605,9 @@ class MindGuardAccessibilityService : AccessibilityService() {
     }
 
     private fun isYoutubeShortsSurface(source: AccessibilityNodeInfo?, root: AccessibilityNodeInfo?): Boolean {
-        if (YOUTUBE_SHORTS_VIEW_IDS.any { source?.viewIdResourceName?.toString()?.lowercase()?.contains(it) == true }) {
+        if (source?.isVisibleToUser == true &&
+            YOUTUBE_SHORTS_VIEW_IDS.any { source.viewIdResourceName?.lowercase()?.contains(it) == true }
+        ) {
             return true
         }
         return root != null && containsYoutubeShortsContainer(root, 0)
@@ -673,7 +708,9 @@ class MindGuardAccessibilityService : AccessibilityService() {
     private fun containsAnySelectedLabel(node: AccessibilityNodeInfo, labels: List<String>, depth: Int): Boolean {
         if (!consumeDetectionTreeNode(depth, 20)) return false
         val value = "${node.text ?: ""} ${node.contentDescription ?: ""} ${node.viewIdResourceName ?: ""}".lowercase()
-        if (value.isNotBlank() && labels.any(value::contains) && (node.isSelected || node.isChecked)) return true
+        if (node.isVisibleToUser && value.isNotBlank() && labels.any(value::contains) &&
+            (node.isSelected || node.isChecked)
+        ) return true
         for (index in 0 until node.childCount) {
             val child = node.getChild(index) ?: continue
             if (containsAnySelectedLabel(child, labels, depth + 1)) return true
@@ -710,6 +747,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
 
     private fun containsYoutubeShortsContainer(node: AccessibilityNodeInfo, depth: Int): Boolean {
         if (!consumeDetectionTreeNode(depth, 20)) return false
+        if (!node.isVisibleToUser) return false
         val viewId = node.viewIdResourceName?.lowercase().orEmpty()
         if (YOUTUBE_SHORTS_VIEW_IDS.any(viewId::contains)) return true
         for (index in 0 until node.childCount) {
@@ -1109,6 +1147,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
             return
         }
         isOverlayExitInProgress = true
+        appHomeBackAttempted = false
         val targetPackage = overlayTargetPackage ?: activeShortVideoPackage ?: trackedPackage
         Log.i(TAG, "overlay_exit_requested trigger=$trigger targetPackage=${targetPackage ?: "unknown"}")
 
@@ -1149,7 +1188,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
             resetTrackedReelsSession()
             exitToDeviceHomeScreen()
         } finally {
-            mainHandler.postDelayed({ isOverlayExitInProgress = false }, BLOCK_SUPPRESSION_MS)
+            mainHandler.postDelayed({ isOverlayExitInProgress = false }, OVERLAY_EXIT_GUARD_MS)
         }
     }
 
@@ -1158,6 +1197,19 @@ class MindGuardAccessibilityService : AccessibilityService() {
         mainHandler.postDelayed({
             if (clickAppHomeTab(packageName)) {
                 Log.i(TAG, "app_home_navigation package=$packageName method=accessibility_tab")
+                return@postDelayed
+            }
+
+            // Back from a full-screen player (notably YouTube Shorts) usually returns to the
+            // app's own previous screen; prefer it to relaunching the same activity/task.
+            val backed = runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }
+                .getOrElse { error ->
+                    Log.w(TAG, "app_home_global_back_failed package=$packageName", error)
+                    false
+                }
+            if (backed) {
+                appHomeBackAttempted = true
+                Log.i(TAG, "app_home_navigation package=$packageName method=single_global_back")
                 return@postDelayed
             }
 
@@ -1184,17 +1236,8 @@ class MindGuardAccessibilityService : AccessibilityService() {
                 return@postDelayed
             }
 
-            val backed = runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }
-                .getOrElse { error ->
-                    Log.w(TAG, "app_home_global_back_failed package=$packageName", error)
-                    false
-                }
-            if (backed) {
-                Log.i(TAG, "app_home_navigation package=$packageName method=single_global_back_fallback")
-            } else {
-                Log.w(TAG, "app_home_navigation_failed_fallback_to_device_home package=$packageName")
-                exitToDeviceHomeScreen()
-            }
+            Log.w(TAG, "app_home_navigation_failed_fallback_to_device_home package=$packageName")
+            exitToDeviceHomeScreen()
         }, OVERLAY_REMOVAL_SETTLE_MS)
         return true
     }
@@ -1220,6 +1263,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
     ): Boolean {
         if (depth > MAX_HOME_TREE_DEPTH || remainingNodes[0] <= 0) return false
         remainingNodes[0]--
+        if (!node.isVisibleToUser) return false
         val viewId = node.viewIdResourceName?.lowercase().orEmpty()
         val text = "${node.text ?: ""} ${node.contentDescription ?: ""}".trim().lowercase()
         val labelMatch = labels.any { label ->
@@ -1258,7 +1302,20 @@ class MindGuardAccessibilityService : AccessibilityService() {
             return
         }
         val rootPackage = root.packageName?.toString()
-        if (rootPackage != packageName) return
+        if (rootPackage != packageName) {
+            if (retriesRemaining > 0) {
+                Log.w(TAG, "app_home_navigation_root_package_mismatch target=$packageName actual=$rootPackage")
+                mainHandler.postDelayed(
+                    { recheckProtectedSurfaceAfterNavigation(packageName, retriesRemaining - 1) },
+                    HOME_NAVIGATION_RECHECK_MS
+                )
+            } else {
+                Log.e(TAG, "app_home_navigation_root_package_mismatch_fallback target=$packageName actual=$rootPackage")
+                endReelsSession()
+                exitToDeviceHomeScreen()
+            }
+            return
+        }
         val probeEvent = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
         try {
             probeEvent.packageName = packageName
@@ -1270,11 +1327,22 @@ class MindGuardAccessibilityService : AccessibilityService() {
             }
 
             if (retriesRemaining > 0) {
-                val retried = clickAppHomeTab(packageName)
+                val retried = if (packageName == YOUTUBE_PACKAGE && stillOnReels && !appHomeBackAttempted) {
+                    val backSent = runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }
+                        .getOrElse { error ->
+                            Log.w(TAG, "youtube_shorts_single_back_retry_failed", error)
+                            false
+                        }
+                    appHomeBackAttempted = backSent
+                    backSent
+                } else {
+                    clickAppHomeTab(packageName)
+                }
                 Log.w(
                     TAG,
                     "app_home_navigation_unconfirmed package=$packageName stillOnReels=$stillOnReels " +
-                            "selectedHome=$homeTabSelected retryClicked=$retried"
+                            "selectedHome=$homeTabSelected retryActionSucceeded=$retried " +
+                            "backAttempted=$appHomeBackAttempted"
                 )
                 if (retried) {
                     mainHandler.postDelayed(
@@ -1285,16 +1353,23 @@ class MindGuardAccessibilityService : AccessibilityService() {
                 }
             }
 
+            if (!stillOnReels) {
+                Log.w(TAG, "app_home_navigation_left_shorts_but_home_selection_unavailable package=$packageName")
+                return
+            }
+
             Log.e(
                 TAG,
                 "app_home_navigation_not_confirmed_fallback_to_device_home " +
                         "package=$packageName stillOnReels=$stillOnReels selectedHome=$homeTabSelected"
             )
+            endReelsSession()
             if (!exitToDeviceHomeScreen()) {
                 Log.e(TAG, "overlay_exit_failed_after_unconfirmed_app_home package=$packageName")
             }
         } catch (error: RuntimeException) {
             Log.w(TAG, "post_navigation_recheck_failed package=$packageName", error)
+            endReelsSession()
             if (!exitToDeviceHomeScreen()) {
                 Log.e(TAG, "device_home_fallback_failed_after_navigation_error package=$packageName")
             }
@@ -1457,6 +1532,9 @@ class MindGuardAccessibilityService : AccessibilityService() {
         private val FACEBOOK_NON_REELS_LABELS = listOf("home", "الرئيسية", "الصفحة الرئيسية", "profile", "الملف الشخصي", "messages", "الرسائل", "search", "بحث", "messenger", "marketplace", "السوق")
         private val APP_HOME_TAB_LABELS = listOf("home", "الرئيسية", "الصفحة الرئيسية")
         private val TIKTOK_HOME_TAB_LABELS = listOf("home", "الرئيسية", "الصفحة الرئيسية", "for you", "for_you", "لك")
+        private val YOUTUBE_NON_REELS_TAB_LABELS = listOf(
+            "home", "الرئيسية", "search", "البحث", "subscriptions", "الاشتراكات", "library", "المكتبة", "you"
+        )
 
         private const val DETECTION_GRACE_MS = 1_200L
         private const val REELS_MONITOR_INTERVAL_MS = 250L
@@ -1464,17 +1542,18 @@ class MindGuardAccessibilityService : AccessibilityService() {
         private const val USAGE_STATS_LOOKBACK_MS = 60 * 60 * 1000L
         private const val FOREGROUND_UNKNOWN_GRACE_MS = 3_000L
         private const val FROZEN_HOME_ACTION_COOLDOWN_MS = 300L
-        private const val BLOCK_SUPPRESSION_MS = 3_500L
-        private const val HOME_NAVIGATION_RECHECK_MS = 450L
+        private const val BLOCK_SUPPRESSION_MS = 350L
+        private const val OVERLAY_EXIT_GUARD_MS = 3_500L
+        private const val HOME_NAVIGATION_RECHECK_MS = 350L
         private const val OVERLAY_REMOVAL_SETTLE_MS = 40L
         private const val DETECTION_LOG_INTERVAL_MS = 1_000L
         private const val IMPORTANT_DETECTION_LOG_INTERVAL_MS = 350L
-        private const val CONTENT_CHANGE_DEBOUNCE_MS = 75L
+        private const val CONTENT_CHANGE_DEBOUNCE_MS = 20L
         private const val MAX_DETECTION_TREE_NODES = 6_000
         private const val MAX_HOME_TREE_DEPTH = 24
         private const val MAX_HOME_TREE_NODES = 600
         private const val MAX_HOME_PARENT_CLICKS = 4
-        private const val ACCESSIBILITY_NOTIFICATION_TIMEOUT_MS = 100L
+        private const val ACCESSIBILITY_NOTIFICATION_TIMEOUT_MS = 0L
         private const val MIN_VIEWER_HEIGHT_FRACTION = 0.40f
         private const val MIN_VIEWER_WIDTH_FRACTION = 0.30f
         private const val FULL_SCREEN_MEDIA_HEIGHT_FRACTION = 0.65f

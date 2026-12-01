@@ -37,11 +37,7 @@ internal object ReelsEntryClickPolicy {
                         dedicatedTabId("home_tab", "foryou_tab", "following_tab")
             "com.google.android.youtube" ->
                 explicitTabDescription(listOf("shorts", "الشورتس")) ||
-                        listOf(
-                            "shorts_tab", "shorts_player", "reel_recycler",
-                            "reel_watch_fragment_root", "reel_progress_bar"
-                        )
-                            .any(viewId::contains)
+                        dedicatedTabId("shorts_tab", "shorts_button", "navigation_shorts")
             else -> text in setOf("reels", "shorts", "ريلز", "الريلز") ||
                     dedicatedTabId("reels_tab", "shorts_tab")
         }

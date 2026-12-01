@@ -8,8 +8,8 @@ internal object ReelsLimitPolicy {
         periodsEnabled: Boolean,
         activePeriodLimitMinutes: Int?
     ): Boolean {
-        val limitMinutes = if (periodsEnabled) {
-            activePeriodLimitMinutes ?: return false
+        val limitMinutes = if (periodsEnabled && activePeriodLimitMinutes != null) {
+            activePeriodLimitMinutes
         } else {
             globalLimitMinutes
         }

@@ -28,6 +28,9 @@ internal object ReelsSurfaceEvidencePolicy {
                 (evidence.actionCount >= 1 || evidence.reelsLabelVisible || evidence.feedLabelVisible)
     }
 
+    fun isYouTubeShortsSurface(visibleShortsMarker: Boolean, shortsEntryClicked: Boolean): Boolean =
+        shortsEntryClicked || visibleShortsMarker
+
     /** Instagram's existing working path is preserved, but ordinary Home posts need stronger proof. */
     fun isInstagramSurface(evidence: ReelsSurfaceEvidence, reelsEntryClicked: Boolean): Boolean {
         if (reelsEntryClicked) return true
@@ -37,8 +40,10 @@ internal object ReelsSurfaceEvidencePolicy {
                     (evidence.reelsLabelVisible || evidence.largeReelsNode)
         }
         if (evidence.selectedReelsTab || evidence.largeReelsNode) return true
-        // Keep the previously working Instagram path: a large player plus two independent actions.
-        if (evidence.largeMediaNode && evidence.actionCount >= 2) return true
+        // A large post video with Like/Comment alone is common on Home; require Reels context or a vertical rail.
+        if (evidence.largeMediaNode && evidence.actionCount >= 2 &&
+            (evidence.reelsLabelVisible || evidence.hasVerticalActionRail)
+        ) return true
         // Some builds expose the vertical rail and actions but omit the player's resource ID.
         if (evidence.largeVerticalScroller && evidence.hasVerticalActionRail && evidence.actionCount >= 2) return true
         return false
