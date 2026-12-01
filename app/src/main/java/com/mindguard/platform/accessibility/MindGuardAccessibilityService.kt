@@ -324,15 +324,28 @@ class MindGuardAccessibilityService : AccessibilityService() {
             return true
         }
 
-        val root = rootInActiveWindow
+        val root = runCatching { rootInActiveWindow }.getOrNull()
+            ?.takeIf { it.packageName?.toString() == packageName } ?: source
+        val reelsEntryClicked = event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED &&
+                when (packageName) {
+                    TIKTOK_PACKAGE, TIKTOK_PACKAGE_ALT, TIKTOK_LITE_PACKAGE ->
+                        TIKTOK_REELS_LABELS.any(clickedText::contains)
+                    INSTAGRAM_PACKAGE, INSTAGRAM_LITE_PACKAGE ->
+                        INSTAGRAM_REELS_LABELS.any(clickedText::contains)
+                    FACEBOOK_PACKAGE, FACEBOOK_LITE_PACKAGE ->
+                        FACEBOOK_REELS_LABELS.any(clickedText::contains)
+                    else -> false
+                }
+        val evidence = if (root != null && packageName in SHORT_VIDEO_EVIDENCE_PACKAGES) {
+            collectReelsSurfaceEvidence(root, packageName)
+        } else ReelsSurfaceEvidence()
         val detected = when (packageName) {
             YOUTUBE_PACKAGE -> isYoutubeShortsSurface(source, root)
             TIKTOK_PACKAGE, TIKTOK_PACKAGE_ALT, TIKTOK_LITE_PACKAGE ->
-                isTikTokReelsSurface(event, source, root, clickedText)
-            INSTAGRAM_PACKAGE, INSTAGRAM_LITE_PACKAGE ->
-                isInstagramReelsSurface(event, source, root, clickedText)
+                ReelsSurfaceEvidencePolicy.isTikTokSurface(evidence, reelsEntryClicked)
+            INSTAGRAM_PACKAGE, INSTAGRAM_LITE_PACKAGE,
             FACEBOOK_PACKAGE, FACEBOOK_LITE_PACKAGE ->
-                isFacebookReelsSurface(event, source, root, clickedText)
+                ReelsSurfaceEvidencePolicy.isInstagramOrFacebookSurface(evidence, reelsEntryClicked)
             else -> isGenericShortVideoSurface(event, source, packageName)
         }
 
@@ -347,9 +360,13 @@ class MindGuardAccessibilityService : AccessibilityService() {
             packageName,
             event,
             detected,
-            if (detected) "app_specific_surface_evidence"
+            if (detected) "multi_signal_surface_evidence"
             else if (remainingDetectionTreeNodes <= 0) "tree_budget_exhausted"
-            else "no_strong_surface_evidence"
+            else "no_combined_surface_evidence",
+            signals = "reelsTab=${evidence.selectedReelsTab},nonReelsTab=${evidence.selectedNonReelsTab}," +
+                    "reelsNode=${evidence.largeReelsNode},media=${evidence.largeMediaNode}," +
+                    "tallScroll=${evidence.largeVerticalScroller},actions=${evidence.actionCount}," +
+                    "actionRail=${evidence.hasVerticalActionRail},entryClick=$reelsEntryClicked"
         )
         return detected
     }
@@ -358,7 +375,8 @@ class MindGuardAccessibilityService : AccessibilityService() {
         packageName: String,
         event: AccessibilityEvent,
         detected: Boolean,
-        reason: String
+        reason: String,
+        signals: String = ""
     ) {
         if (!detected && packageName !in KNOWN_SHORT_VIDEO_PACKAGES) return
         val now = SystemClock.elapsedRealtime()
@@ -374,7 +392,116 @@ class MindGuardAccessibilityService : AccessibilityService() {
             "surface package=$packageName event=${event.eventType} " +
                     "screen=${if (detected) "short_video" else "other"} reason=$reason " +
                     "reelsEnabled=${ProtectionPreferences.isReelsEnabled(this, packageName)} " +
-                    "treeNodesRemaining=$remainingDetectionTreeNodes"
+                    "treeNodesRemaining=$remainingDetectionTreeNodes signals=$signals"
+        )
+    }
+
+    /** Collects semantic, geometry, scrolling and action evidence without exhausting the tree budget. */
+    private fun collectReelsSurfaceEvidence(
+        root: AccessibilityNodeInfo,
+        packageName: String
+    ): ReelsSurfaceEvidence {
+        remainingDetectionTreeNodes = MAX_DETECTION_TREE_NODES
+        val screenWidth = resources.displayMetrics.widthPixels.toFloat().coerceAtLeast(1f)
+        val screenHeight = resources.displayMetrics.heightPixels.toFloat().coerceAtLeast(1f)
+        val actionPositions = mutableMapOf<String, Pair<Float, Float>>()
+        var selectedReelsTab = false
+        var selectedNonReelsTab = false
+        var reelsLabelVisible = false
+        var feedLabelVisible = false
+        var largeReelsNode = false
+        var largeMediaNode = false
+        var largeVerticalScroller = false
+        var hasLikeAction = false
+        var hasCommentAction = false
+        var hasShareAction = false
+
+        val reelsLabels = when (packageName) {
+            TIKTOK_PACKAGE, TIKTOK_PACKAGE_ALT, TIKTOK_LITE_PACKAGE -> listOf(
+                "reels", "reel", "for you", "for_you", "foryou", "following", "لك", "متابعة", "أتابعه"
+            )
+            INSTAGRAM_PACKAGE, INSTAGRAM_LITE_PACKAGE -> INSTAGRAM_REELS_LABELS
+            else -> FACEBOOK_REELS_LABELS
+        }
+        val nonReelsLabels = when (packageName) {
+            TIKTOK_PACKAGE, TIKTOK_PACKAGE_ALT, TIKTOK_LITE_PACKAGE -> TIKTOK_NON_REELS_SCREEN_LABELS
+            INSTAGRAM_PACKAGE, INSTAGRAM_LITE_PACKAGE -> INSTAGRAM_NON_REELS_LABELS
+            else -> FACEBOOK_NON_REELS_LABELS
+        }
+        val likeLabels = listOf("like", "likes", "liked", "إعجاب", "أعجبني", "اعجبني")
+        val commentLabels = listOf("comment", "comments", "تعليق", "تعليقات")
+        val shareLabels = listOf("share", "send", "مشاركة", "أرسل", "ارسال")
+        val mediaTokens = listOf("video", "player", "surface", "texture", "media", "aweme")
+        val reelTokens = listOf("reel", "reels", "clips")
+
+        fun visit(node: AccessibilityNodeInfo, depth: Int) {
+            if (!consumeDetectionTreeNode(depth, 28)) return
+            if (!node.isVisibleToUser) return
+            val text = "${node.text ?: ""} ${node.contentDescription ?: ""}".lowercase()
+            val viewId = node.viewIdResourceName?.lowercase().orEmpty()
+            val className = node.className?.toString()?.lowercase().orEmpty()
+            val semanticText = "$text $viewId $className"
+            val selected = node.isSelected || node.isChecked
+            val hasReelsLabel = reelsLabels.any(semanticText::contains)
+            if (hasReelsLabel) reelsLabelVisible = true
+            if (selected && hasReelsLabel) selectedReelsTab = true
+            if (selected && nonReelsLabels.any(semanticText::contains)) selectedNonReelsTab = true
+            if (packageName in setOf(TIKTOK_PACKAGE, TIKTOK_PACKAGE_ALT, TIKTOK_LITE_PACKAGE) &&
+                listOf("for you", "for_you", "foryou", "following", "لك", "متابعة", "أتابعه")
+                    .any(semanticText::contains)
+            ) feedLabelVisible = true
+
+            val bounds = Rect()
+            node.getBoundsInScreen(bounds)
+            val isLarge = bounds.height() >= screenHeight * MIN_VIEWER_HEIGHT_FRACTION &&
+                    bounds.width() >= screenWidth * MIN_VIEWER_WIDTH_FRACTION
+            if (isLarge && reelTokens.any(semanticText::contains)) largeReelsNode = true
+            if (isLarge && mediaTokens.any(semanticText::contains)) largeMediaNode = true
+            if (isLarge && node.isScrollable) largeVerticalScroller = true
+
+            fun recordAction(labels: List<String>, key: String): Boolean {
+                if (labels.none(semanticText::contains)) return false
+                if (key !in actionPositions && bounds.width() > 0 && bounds.height() > 0) {
+                    actionPositions[key] = Pair(
+                        (bounds.left + bounds.right) / 2f,
+                        (bounds.top + bounds.bottom) / 2f
+                    )
+                }
+                return true
+            }
+            hasLikeAction = recordAction(likeLabels, "like") || hasLikeAction
+            hasCommentAction = recordAction(commentLabels, "comment") || hasCommentAction
+            hasShareAction = recordAction(shareLabels, "share") || hasShareAction
+
+            for (index in 0 until node.childCount) {
+                val child = runCatching { node.getChild(index) }.getOrNull() ?: continue
+                visit(child, depth + 1)
+                if (remainingDetectionTreeNodes <= 0) break
+            }
+        }
+        visit(root, 0)
+
+        val actionPoints = actionPositions.values.toList()
+        val hasVerticalActionRail = actionPoints.size >= 2 && actionPoints.any { first ->
+            actionPoints.any { second ->
+                val verticalGap = kotlin.math.abs(first.second - second.second)
+                val horizontalGap = kotlin.math.abs(first.first - second.first)
+                val nearScreenEdge = first.first < screenWidth * .38f || first.first > screenWidth * .62f
+                nearScreenEdge && verticalGap >= screenHeight * .16f && horizontalGap <= screenWidth * .25f
+            }
+        }
+        return ReelsSurfaceEvidence(
+            selectedReelsTab = selectedReelsTab,
+            selectedNonReelsTab = selectedNonReelsTab,
+            reelsLabelVisible = reelsLabelVisible,
+            feedLabelVisible = feedLabelVisible,
+            largeReelsNode = largeReelsNode,
+            largeMediaNode = largeMediaNode,
+            largeVerticalScroller = largeVerticalScroller,
+            hasLikeAction = hasLikeAction,
+            hasCommentAction = hasCommentAction,
+            hasShareAction = hasShareAction,
+            hasVerticalActionRail = hasVerticalActionRail
         )
     }
 
@@ -749,7 +876,16 @@ class MindGuardAccessibilityService : AccessibilityService() {
 
     private fun showReelsOverlay(packageName: String) {
         overlayTargetPackage = packageName
-        if (reelsOverlay != null) return
+        val existingOverlay = reelsOverlay
+        if (existingOverlay != null) {
+            if (runCatching { existingOverlay.isAttachedToWindow }.getOrDefault(false)) {
+                Log.d(TAG, "blocking_overlay_already_attached package=$packageName")
+                return
+            }
+            // A detached stale View must not suppress all later attempts to block.
+            reelsOverlay = null
+            Log.w(TAG, "blocking_overlay_stale_reference_cleared package=$packageName")
+        }
         val windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.WHITE)
@@ -826,7 +962,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
                 if (targetPackage != null && navigated && !isTikTokTarget) {
                     mainHandler.postDelayed(
                         { recheckProtectedSurfaceAfterNavigation(targetPackage) },
-                        BLOCK_SUPPRESSION_MS
+                        HOME_NAVIGATION_RECHECK_MS
                     )
                 }
             }
@@ -943,7 +1079,6 @@ class MindGuardAccessibilityService : AccessibilityService() {
                     viewId.contains(label.replace(' ', '_'))
         }
         if (labelMatch) {
-            val alreadySelected = node.isSelected || node.isChecked
             var candidate: AccessibilityNodeInfo? = node
             repeat(MAX_HOME_PARENT_CLICKS) {
                 val current = candidate ?: return@repeat
@@ -952,7 +1087,6 @@ class MindGuardAccessibilityService : AccessibilityService() {
                 ) return true
                 candidate = current.parent
             }
-            if (alreadySelected) return true
         }
         for (index in 0 until node.childCount) {
             val child = node.getChild(index) ?: continue
@@ -961,17 +1095,40 @@ class MindGuardAccessibilityService : AccessibilityService() {
         return false
     }
 
-    private fun recheckProtectedSurfaceAfterNavigation(packageName: String) {
-        if (rootInActiveWindow?.packageName?.toString() != packageName) return
+    private fun recheckProtectedSurfaceAfterNavigation(packageName: String, retriesRemaining: Int = 1) {
+        val rootPackage = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull()
+        if (rootPackage != packageName) return
         val probeEvent = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
         try {
             probeEvent.packageName = packageName
-            if (isShortVideoSurface(probeEvent, packageName) &&
-                ProtectionPreferences.isReelsEnabled(this, packageName) &&
+            val stillOnReels = isShortVideoSurface(probeEvent, packageName)
+            if (!stillOnReels) {
+                Log.i(TAG, "app_home_navigation_verified package=$packageName")
+                return
+            }
+
+            if (retriesRemaining > 0) {
+                val retried = clickAppHomeTab(packageName)
+                Log.w(
+                    TAG,
+                    "app_home_navigation_still_on_reels package=$packageName retryClicked=$retried"
+                )
+                if (retried) {
+                    mainHandler.postDelayed(
+                        { recheckProtectedSurfaceAfterNavigation(packageName, retriesRemaining - 1) },
+                        HOME_NAVIGATION_RECHECK_MS
+                    )
+                    return
+                }
+            }
+
+            if (ProtectionPreferences.isReelsEnabled(this, packageName) &&
                 hasExceededReelsLimit(packageName)
             ) {
                 updateUsage(packageName, SystemClock.elapsedRealtime())
                 blockReelsSurface(packageName, "limit_still_exceeded_after_app_home")
+            } else {
+                Log.e(TAG, "app_home_navigation_not_confirmed package=$packageName")
             }
         } catch (error: RuntimeException) {
             Log.w(TAG, "post_navigation_recheck_failed package=$packageName", error)
@@ -1085,6 +1242,15 @@ class MindGuardAccessibilityService : AccessibilityService() {
             FACEBOOK_PACKAGE,
             FACEBOOK_LITE_PACKAGE
         )
+        private val SHORT_VIDEO_EVIDENCE_PACKAGES = setOf(
+            TIKTOK_PACKAGE,
+            TIKTOK_PACKAGE_ALT,
+            TIKTOK_LITE_PACKAGE,
+            INSTAGRAM_PACKAGE,
+            INSTAGRAM_LITE_PACKAGE,
+            FACEBOOK_PACKAGE,
+            FACEBOOK_LITE_PACKAGE
+        )
 
         // Common short-video keywords for label detection
         private val TIKTOK_REELS_LABELS = listOf(
@@ -1122,6 +1288,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
         private const val FOREGROUND_UNKNOWN_GRACE_MS = 3_000L
         private const val FROZEN_HOME_ACTION_COOLDOWN_MS = 300L
         private const val BLOCK_SUPPRESSION_MS = 900L
+        private const val HOME_NAVIGATION_RECHECK_MS = 450L
         private const val DETECTION_LOG_INTERVAL_MS = 1_000L
         private const val IMPORTANT_DETECTION_LOG_INTERVAL_MS = 350L
         private const val CONTENT_CHANGE_DEBOUNCE_MS = 75L
