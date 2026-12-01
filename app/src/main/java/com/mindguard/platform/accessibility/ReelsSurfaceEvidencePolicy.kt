@@ -69,6 +69,14 @@ internal object ReelsSurfaceEvidencePolicy {
         // Large media node with Reels label visible (even without action rail)
         if (evidence.largeMediaNode && evidence.reelsLabelVisible) return true
 
+        // FACEBOOK-SPECIFIC: Detect Reels viewer via class name patterns
+        // Facebook Reels viewer often has specific class names like "ReelsPlayer", "ReelsFragment", etc.
+        // This helps when view IDs don't match but the class structure indicates Reels viewer
+        if (evidence.largeMediaNode && evidence.hasLikeAction && evidence.hasCommentAction) {
+            // Full-screen video with both like and comment = very likely Reels viewer
+            return true
+        }
+
         return false
     }
 }

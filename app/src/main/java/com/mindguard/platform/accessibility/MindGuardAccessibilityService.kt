@@ -34,6 +34,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
     private var activeShortVideoPackage: String? = null
     private var overlayTargetPackage: String? = null
     private var suppressReelsUntil = 0L
+    private var isOverlayShowing = false
     private val lastDetectionLogAt = mutableMapOf<String, Long>()
     private var lastContentChangeSignature = ""
     private var lastContentChangeAt = 0L
@@ -453,16 +454,25 @@ class MindGuardAccessibilityService : AccessibilityService() {
             INSTAGRAM_PACKAGE, INSTAGRAM_LITE_PACKAGE -> INSTAGRAM_NON_REELS_LABELS
             else -> FACEBOOK_NON_REELS_LABELS
         }
-        val likeLabels = listOf("like", "likes", "liked", "إعجاب", "أعجبني", "اعجبني", "تفاعلات", "زر الإعجاب")
-        val commentLabels = listOf("comment", "comments", "تعليق", "تعليقات", "إضافة تعليق", "كتابة تعليق")
-        val shareLabels = listOf("share", "send", "مشاركة", "أرسل", "ارسال", "إعادة نشر", "إعادة نكش", "repost")
+        val likeLabels = listOf(
+            "like", "likes", "liked", "إعجاب", "أعجبني", "اعجبني", "تفاعلات", "زر الإعجاب",
+            "heart", "favorite", "قلب", "لايك", "like_button", "reaction_like"
+        )
+        val commentLabels = listOf(
+            "comment", "comments", "تعليق", "تعليقات", "إضافة تعليق", "كتابة تعليق",
+            "comment_button", "chat", "chat_bubble", "speech_bubble", "تعليقات"
+        )
+        val shareLabels = listOf(
+            "share", "send", "مشاركة", "أرسل", "ارسال", "إعادة نشر", "إعادة نكش", "repost",
+            "share_button", "send_to", "forward", "إرسال", "نسخ الرابط", "copy_link"
+        )
         val mediaTokens = listOf("video", "player", "surface", "texture", "media", "aweme", "exoplayer", "videoview", "videoplayer", "clips", "reel")
         val reelTokens = listOf("reel", "reels", "clips", "ريلز", "الريلز", "shorts", "fb_shorts")
 
         // Use more permissive size thresholds for Instagram/Facebook
         val isInstaOrFb = packageName in setOf(INSTAGRAM_PACKAGE, INSTAGRAM_LITE_PACKAGE, FACEBOOK_PACKAGE, FACEBOOK_LITE_PACKAGE)
-        val minHeightFraction = if (isInstaOrFb) 0.35f else MIN_VIEWER_HEIGHT_FRACTION
-        val minWidthFraction = if (isInstaOrFb) 0.25f else MIN_VIEWER_WIDTH_FRACTION
+        val minHeightFraction = if (isInstaOrFb) 0.25f else MIN_VIEWER_HEIGHT_FRACTION
+        val minWidthFraction = if (isInstaOrFb) 0.15f else MIN_VIEWER_WIDTH_FRACTION
 
         fun visit(node: AccessibilityNodeInfo, depth: Int) {
             if (!consumeDetectionTreeNode(depth, 28)) return
@@ -493,7 +503,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
                 val boundsHeight = bounds.height()
                 val boundsWidth = bounds.width()
                 val isSignificantScroll = if (isInstaOrFb) {
-                    boundsHeight >= screenHeight * 0.3f && boundsWidth >= screenWidth * 0.4f
+                    boundsHeight >= screenHeight * 0.2f && boundsWidth >= screenWidth * 0.3f
                 } else {
                     isLarge
                 }
@@ -917,6 +927,13 @@ class MindGuardAccessibilityService : AccessibilityService() {
     }
 
     private fun showReelsOverlay(packageName: String) {
+        // Check suppression - don't show overlay if recently suppressed
+        val now = SystemClock.elapsedRealtime()
+        if (now < suppressReelsUntil) {
+            Log.d(TAG, "blocking_overlay_suppressed package=$packageName remainingMs=${suppressReelsUntil - now}")
+            return
+        }
+
         overlayTargetPackage = packageName
         val existingOverlay = reelsOverlay
         if (existingOverlay != null) {
@@ -926,7 +943,14 @@ class MindGuardAccessibilityService : AccessibilityService() {
             }
             // A detached stale View must not suppress all later attempts to block.
             reelsOverlay = null
+            isOverlayShowing = false
             Log.w(TAG, "blocking_overlay_stale_reference_cleared package=$packageName")
+        }
+
+        // Also check if overlay is already showing
+        if (isOverlayShowing) {
+            Log.d(TAG, "blocking_overlay_already_showing package=$packageName")
+            return
         }
 
         fun handleReturnToHome() {
@@ -944,12 +968,19 @@ class MindGuardAccessibilityService : AccessibilityService() {
             }
             activeShortVideoPackage = null
             overlayTargetPackage = null
+            // Set suppression to prevent re-showing overlay immediately after navigation
             suppressReelsUntil = SystemClock.elapsedRealtime() + BLOCK_SUPPRESSION_MS
 
             // Try to click the app's Home tab first (most reliable - goes to app's main feed)
             val clickedHomeTab = targetPackage != null && clickAppHomeTab(targetPackage)
             if (clickedHomeTab) {
                 Log.i(TAG, "overlay_return_home_clicked_home_tab_success targetPackage=$targetPackage")
+                // Re-check after navigation to verify we left the Reels surface
+                if (targetPackage != null) {
+                    mainHandler.postDelayed({
+                        recheckProtectedSurfaceAfterNavigation(targetPackage, 1)
+                    }, HOME_NAVIGATION_RECHECK_MS)
+                }
                 return
             }
 
@@ -1047,15 +1078,17 @@ class MindGuardAccessibilityService : AccessibilityService() {
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         )
         val added = runCatching { windowManager.addView(root, params) }
         if (added.isSuccess) {
             reelsOverlay = root
+            isOverlayShowing = true
             Log.i(TAG, "blocking_overlay_shown package=$packageName reason=usage_limit_exceeded")
         } else {
             overlayTargetPackage = null
+            isOverlayShowing = false
             Log.e(TAG, "blocking_overlay_failed package=$packageName", added.exceptionOrNull())
         }
     }
@@ -1190,6 +1223,7 @@ class MindGuardAccessibilityService : AccessibilityService() {
         val removed = runCatching { windowManager.removeViewImmediate(overlay) }
         if (removed.isSuccess || !runCatching { overlay.isAttachedToWindow }.getOrDefault(true)) {
             reelsOverlay = null
+            isOverlayShowing = false
         } else {
             Log.w(TAG, "blocking_overlay_remove_failed package=${overlayTargetPackage ?: "unknown"}", removed.exceptionOrNull())
         }
@@ -1217,8 +1251,8 @@ class MindGuardAccessibilityService : AccessibilityService() {
     private fun blockReelsSurface(packageName: String, reason: String = "usage_limit_exceeded") {
         mainHandler.removeCallbacks(reelsMonitor)
         // Use one consistent blocking surface for Facebook, Instagram, and TikTok.
-        // showReelsOverlay is idempotent, so repeated accessibility events do not stack overlays.
-        Log.i(TAG, "block package=$packageName reason=$reason")
+        // showReelsOverlay checks suppression internally to prevent re-showing.
+        Log.i(TAG, "block package=$packageName reason=$reason suppressUntil=$suppressReelsUntil")
         showReelsOverlay(packageName)
     }
 
@@ -1381,7 +1415,20 @@ class MindGuardAccessibilityService : AccessibilityService() {
             "clips_action_bar",
             "clips_root_view",
             "clips_video_layout",
-            "instagram_reels_tab"
+            "instagram_reels_tab",
+            // New Instagram UI patterns (2024-2025)
+            "reels_clips_fragment",
+            "reels_container",
+            "reels_view_pager",
+            "clips_recycler_view",
+            "reels_root",
+            "reels_scroll_view",
+            "reels_tab_layout",
+            "reels_media_view",
+            "reel_view",
+            "clips_view",
+            "igtv_video_view",
+            "reels_fragment"
         )
 
         // Facebook Reels view IDs (com.facebook.katana & com.facebook.lite)
@@ -1398,7 +1445,21 @@ class MindGuardAccessibilityService : AccessibilityService() {
             "reels_feed",
             "reels_viewer_page",
             "watch_reels_tab_container",
-            "video_reels_player"
+            "video_reels_player",
+            // New Facebook UI patterns (2024-2025)
+            "reels_container",
+            "reels_root",
+            "reels_pager",
+            "reels_recycler_view",
+            "reels_scroll_view",
+            "reels_media_view",
+            "reel_view",
+            "reels_fragment",
+            "video_player_reels",
+            "reels_video_container",
+            "fb_reels_root",
+            "reels_tab_layout",
+            "reels_content_view"
         )
     }
 }
