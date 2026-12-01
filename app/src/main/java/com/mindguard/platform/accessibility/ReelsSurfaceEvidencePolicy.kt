@@ -59,6 +59,16 @@ internal object ReelsSurfaceEvidencePolicy {
         // Vertical scroller (feed) with Reels label and action rail
         if (evidence.largeVerticalScroller && evidence.hasVerticalActionRail && evidence.reelsLabelVisible) return true
 
+        // More lenient detection for Instagram/Facebook:
+        // Full-screen video player with ANY action button (like/comment/share)
+        if (evidence.largeMediaNode && evidence.actionCount >= 1) return true
+
+        // Vertical scroller with Reels label and any action buttons (not requiring vertical rail)
+        if (evidence.largeVerticalScroller && evidence.reelsLabelVisible && evidence.actionCount >= 1) return true
+
+        // Large media node with Reels label visible (even without action rail)
+        if (evidence.largeMediaNode && evidence.reelsLabelVisible) return true
+
         return false
     }
 }

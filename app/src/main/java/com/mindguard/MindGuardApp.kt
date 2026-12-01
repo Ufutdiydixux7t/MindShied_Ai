@@ -38,15 +38,19 @@ fun MindGuardApp(
                             .addCategory(Intent.CATEGORY_HOME)
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     } else {
-                        blockedPackageName?.let { context.packageManager.getLaunchIntentForPackage(it) }
+                        blockedPackageName?.let { pkg ->
+                            context.packageManager.getLaunchIntentForPackage(pkg)?.apply {
+                                addFlags(
+                                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                            Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+                                )
+                            }
+                        }
                     }
                     val openedDestination = destinationIntent?.let { intent ->
                         runCatching {
-                            if (!isTikTok) intent.addFlags(
-                                Intent.FLAG_ACTIVITY_NEW_TASK or
-                                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                                        Intent.FLAG_ACTIVITY_SINGLE_TOP
-                            )
                             context.startActivity(intent)
                             true
                         }.getOrDefault(false)
@@ -54,6 +58,12 @@ fun MindGuardApp(
                     if (openedDestination) {
                         (context as? Activity)?.finish()
                     } else {
+                        // Fallback: go to device home screen
+                        val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+                            addCategory(Intent.CATEGORY_HOME)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        runCatching { context.startActivity(homeIntent) }
                         showBlockedScreen = false
                     }
                 }
